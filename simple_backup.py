@@ -35,13 +35,14 @@ import sys
 import threading
 import time
 
-__version__ = "1.0.4"  # при каждой новой сборке: 1.0.5, 1.0.6, ...
+__version__ = "1.0.5"  # при каждой новой сборке: 1.0.6, 1.0.7, ...
 
 APP_NAME = "SimpleBackup"
 TASK_COPY = "SimpleBackup-Copy"
 TASK_ARCHIVE = "SimpleBackup-Archive"
 OLD_TASK = "SimpleBackup"  # задача версии 1.0.0, удаляется при сохранении
-PREFIX = "full_"
+PREFIX = "full_"  # название копии по умолчанию (к нему добавляется дата)
+BAD_NAME_CHARS = '\\/:*?"<>|'
 DONE_FILE = "_ГОТОВО.txt"
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0  # не показывать окна консоли
 LOCK_POLL = 10           # секунд между проверками, свободен ли другой процесс
@@ -71,6 +72,9 @@ DEFAULT_CONFIG = {
     "video_ext": "mp4 avi mkv mov wmv flv mpeg mpg webm m4v 3gp",
     # 3. Куда копировать и когда
     "dest": "",
+    "name_prefix": PREFIX,       # название копии: <name_prefix>ГГГГ-ММ-ДД
+    "source_subfolder": False,   # True: <копия>\<источник>\<папка>; False: <копия>\<папка>
+    "log_dir": "",               # пусто = <Бэкап в>\logs
     "keep_days": 7,
     "copy_schedule": False,
     "copy_days": [0, 1, 2, 3, 4, 5, 6],   # 0 = понедельник
@@ -213,22 +217,46 @@ def fmt_date(d):
         return d
 
 
-def copies_on_disk(cfg):
-    """Даты копий full_ГГГГ-ММ-ДД, которые есть в папке бэкапа."""
-    result = []
+def copy_name(cfg, date):
+    return (cfg.get("name_prefix") or "") + date
+
+
+def copy_dirs(cfg, state=None):
+    """{дата: имя папки} копий в папке бэкапа. Узнаёт и копии со старым названием:
+    программа помнит имя папки каждой своей копии, а «full_ДАТА» узнаёт всегда."""
+    state = state or load_state()
+    result = {}
     for name in list_subfolders(cfg["dest"]) if cfg["dest"] else []:
-        if name.startswith(PREFIX):
-            try:
-                dt.datetime.strptime(name[len(PREFIX):], "%Y-%m-%d")
-                result.append(name[len(PREFIX):])
-            except ValueError:
-                pass
-    return sorted(result)
+        date = name[-10:]
+        try:
+            dt.datetime.strptime(date, "%Y-%m-%d")
+        except ValueError:
+            continue
+        known = {copy_name(cfg, date), PREFIX + date, state["copies"].get(date, {}).get("dir", "")}
+        if name in known and (date not in result or name == copy_name(cfg, date)):
+            result[date] = name
+    return result
+
+
+def copy_dir(cfg, date, state=None):
+    name = copy_dirs(cfg, state).get(date) or copy_name(cfg, date)
+    return os.path.join(cfg["dest"], name)
+
+
+def copies_on_disk(cfg, state=None):
+    """Даты копий, которые есть в папке бэкапа."""
+    return sorted(copy_dirs(cfg, state))
+
+
+def log_dir(cfg):
+    if cfg.get("log_dir"):
+        return cfg["log_dir"]
+    return os.path.join(cfg["dest"], "logs") if cfg["dest"] else os.path.join(app_dir(), "logs")
 
 
 def good_copies(cfg, state):
     """Копии, которые есть на диске и завершились без ошибок."""
-    return [d for d in copies_on_disk(cfg) if state["copies"].get(d, {}).get("status") == "OK"]
+    return [d for d in copies_on_disk(cfg, state) if state["copies"].get(d, {}).get("status") == "OK"]
 
 
 def choose_copy(cfg, state):
@@ -267,6 +295,18 @@ def check_copy_config(cfg):
                 problems.append("Папка бэкапа не может быть внутри источника %s." % s["path"])
     if cfg["copy_schedule"] and not cfg["copy_days"]:
         problems.append("Для расписания копирования отметьте хотя бы один день.")
+    bad = [ch for ch in cfg.get("name_prefix", "") if ch in BAD_NAME_CHARS]
+    if bad:
+        problems.append("В названии копии нельзя использовать символы: %s" % " ".join(sorted(set(bad))))
+    if not cfg.get("source_subfolder"):
+        seen = {}
+        for s in cfg["sources"]:
+            for f in s["folders"]:
+                k = f.lower()
+                if k in seen and seen[k] != s["path"]:
+                    problems.append("Папка «%s» отмечена в двух источниках (%s и %s). Включите «Создавать папку "
+                                    "источника в копии» или снимите одну галочку." % (f, seen[k], s["path"]))
+                seen[k] = s["path"]
     return problems
 
 
@@ -314,7 +354,7 @@ class Log:
 
 
 def make_log(cfg, kind, sink):
-    return Log(os.path.join(cfg["dest"], "logs") if cfg["dest"] else os.path.join(app_dir(), "logs"), kind, sink)
+    return Log(log_dir(cfg), kind, sink)
 
 
 def run_cmd(args, stop):
@@ -429,7 +469,8 @@ def copy_folders(cfg, log, stop, dest):
             log.write("Пропуск «%s»: папка целиком в исключениях" % folder)
             continue
         log.write("Копирую «%s» (%d из %d)..." % (folder, i, len(jobs)))
-        args = ["robocopy", src, os.path.join(dest, s["name"], folder),
+        target = os.path.join(dest, s["name"], folder) if cfg.get("source_subfolder") else os.path.join(dest, folder)
+        args = ["robocopy", src, target,
                 "/MIR", "/Z", "/DCOPY:T", "/R:2", "/W:5", "/NP", "/XJ"]
         if exts:
             args += ["/XF"] + exts
@@ -465,10 +506,11 @@ def cleanup(cfg, log, today):
             keep.add(pending)
     log.write("Удаление копий старше %d дн. Сохраняются: %s" % (days, ", ".join(fmt_date(d) for d in sorted(keep)) or "-"))
     errors = 0
-    for d in copies_on_disk(cfg):
+    dirs = copy_dirs(cfg, state)
+    for d in sorted(dirs):
         if d in keep or (today - dt.datetime.strptime(d, "%Y-%m-%d").date()).days <= days:
             continue
-        path = os.path.join(cfg["dest"], PREFIX + d)
+        path = os.path.join(cfg["dest"], dirs[d])
         shutil.rmtree(path, ignore_errors=True)
         if os.path.exists(path):
             log.write("  ОШИБКА: не удалось удалить %s" % path)
@@ -497,11 +539,19 @@ def run_copy(cfg, sink=None, stop=None):
             return False
         now = dt.datetime.now()
         today = now.strftime("%Y-%m-%d")
-        update_state(lambda st: st["copies"].update({today: {"status": "ВЫПОЛНЯЕТСЯ", "archived": ""}}))
-        backup_dir = os.path.join(cfg["dest"], PREFIX + today)
+        layout = "source" if cfg.get("source_subfolder") else "flat"
+        name = copy_name(cfg, today)
+        backup_dir = os.path.join(cfg["dest"], name)
+        prev = load_state()["copies"].get(today, {})
+        if os.path.isdir(backup_dir) and prev.get("dir") == name and prev.get("layout", "source") != layout:
+            log.write("Структура папок изменилась: сегодняшняя копия будет сделана заново.")
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        info = {"status": "ВЫПОЛНЯЕТСЯ", "archived": "", "dir": name, "layout": layout}
+        update_state(lambda st: st["copies"].__setitem__(today, dict(info)))
         os.makedirs(backup_dir, exist_ok=True)
         ok = copy_folders(cfg, log, stop, backup_dir)
-        update_state(lambda st: st["copies"].__setitem__(today, {"status": "OK" if ok else "ОШИБКА", "archived": ""}))
+        info["status"] = "OK" if ok else "ОШИБКА"
+        update_state(lambda st: st["copies"].__setitem__(today, dict(info)))
         if ok:
             ok = cleanup(cfg, log, now.date())
         else:
@@ -528,8 +578,9 @@ def run_copy(cfg, sink=None, stop=None):
 # ---------------------------------------------------------------- архивация
 def archive_copy(cfg, log, stop, date):
     seven = find_7z(cfg)
-    src_dir = os.path.join(cfg["dest"], PREFIX + date)
-    target = os.path.join(cfg["archive_dest"], date[:4], PREFIX + date)
+    state = load_state()
+    src_dir = copy_dir(cfg, date, state)
+    target = os.path.join(cfg["archive_dest"], date[:4], os.path.basename(src_dir))
     log.write("Архивирую копию %s в %s" % (fmt_date(date), target))
     try:
         os.makedirs(target, exist_ok=True)
@@ -539,8 +590,10 @@ def archive_copy(cfg, log, stop, date):
     done = os.path.join(target, DONE_FILE)
     if os.path.exists(done):
         os.remove(done)  # архив переделывается: пока не готов, отметки нет
-    jobs = [(s, f) for s in list_subfolders(src_dir) if s != "logs"
-            for f in list_subfolders(os.path.join(src_dir, s))]
+    if state["copies"].get(date, {}).get("layout", "source") == "source":  # <копия>\<источник>\<папка>
+        jobs = [(s, f) for s in list_subfolders(src_dir) for f in list_subfolders(os.path.join(src_dir, s))]
+    else:                                                                  # <копия>\<папка>
+        jobs = [("", f) for f in list_subfolders(src_dir)]
     if not jobs:
         log.write("ОШИБКА: в копии нет папок.")
         return False

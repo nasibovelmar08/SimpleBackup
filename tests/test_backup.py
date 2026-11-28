@@ -61,6 +61,7 @@ def test_copy(env):
     tmp, cfg = env
     (tmp / "BACKUPS" / "full_2000-01-01").mkdir(parents=True)
     (tmp / "BACKUPS" / "my_other_folder").mkdir()
+    cfg["source_subfolder"] = True
     lines = []
     assert sb.run_copy(cfg, lines.append), "\n".join(lines)
     assert any(sb.__version__ in l for l in lines)
@@ -75,6 +76,64 @@ def test_copy(env):
     assert (tmp / "BACKUPS" / "my_other_folder").exists()
     assert not (tmp / "ARCH").exists()                         # копирование не архивирует
     assert sb.load_state()["copies"][TODAY]["status"] == "OK"
+
+
+def test_flat_layout_copy_and_archive(env):
+    tmp, cfg = env
+    assert cfg["source_subfolder"] is False                  # по умолчанию без папки источника
+    lines = []
+    assert sb.run_copy(cfg, lines.append), "\n".join(lines)
+    b = tmp / "BACKUPS" / ("full_" + TODAY)
+    assert (b / "HR" / "doc.txt").exists() and (b / "IT").exists()
+    assert not (b / "My Drive").exists()
+    assert sb.run_archive(cfg, lines.append), "\n".join(lines)
+    out = tmp / "ARCH" / TODAY[:4] / ("full_" + TODAY)
+    assert (out / "HR.7z").exists() and (out / sb.DONE_FILE).exists()
+
+
+def test_layout_change_rebuilds_today(env):
+    tmp, cfg = env
+    cfg["source_subfolder"] = True
+    assert sb.run_copy(cfg, lambda s: None)
+    cfg["source_subfolder"] = False
+    assert sb.run_copy(cfg, lambda s: None)
+    b = tmp / "BACKUPS" / ("full_" + TODAY)
+    assert (b / "HR").exists() and not (b / "My Drive").exists()
+
+
+def test_copy_name_and_old_copies_cleaned(env):
+    tmp, cfg = env
+    fake_copy(tmp, days_ago(10))                              # старое название full_
+    cfg["name_prefix"] = "Бэкап_"
+    assert sb.copy_name(cfg, TODAY) == "Бэкап_" + TODAY
+    assert sb.run_copy(cfg, lambda s: None)
+    assert (tmp / "BACKUPS" / ("Бэкап_" + TODAY) / "HR").exists()
+    assert not (tmp / "BACKUPS" / ("full_" + days_ago(10))).exists()
+    assert sb.copies_on_disk(cfg) == [TODAY]
+    assert sb.run_archive(cfg, lambda s: None)
+    assert (tmp / "ARCH" / TODAY[:4] / ("Бэкап_" + TODAY) / "HR.7z").exists()
+
+
+def test_name_and_duplicate_checks(env):
+    tmp, cfg = env
+    cfg["name_prefix"] = "a/b"
+    assert sb.check_copy_config(cfg)
+    cfg["name_prefix"] = "full_"
+    other = tmp / "Disk2" / "Drive2"
+    (other / "HR").mkdir(parents=True)
+    cfg["sources"].append({"path": str(other), "name": "Drive2", "folders": ["HR"], "known": ["HR"]})
+    assert any("HR" in e for e in sb.check_copy_config(cfg))  # две папки HR в одной копии
+    cfg["source_subfolder"] = True
+    assert not sb.check_copy_config(cfg)
+
+
+def test_log_folder_option(env):
+    tmp, cfg = env
+    assert sb.log_dir(cfg) == os.path.join(cfg["dest"], "logs")
+    cfg["log_dir"] = str(tmp / "MyLogs")
+    assert sb.run_copy(cfg, lambda s: None)
+    assert list((tmp / "MyLogs").iterdir())
+    assert not (tmp / "BACKUPS" / "logs").exists()
 
 
 def test_failed_copy_is_not_archived_and_keeps_old(env):

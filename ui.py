@@ -4,6 +4,7 @@ import datetime as dt
 import json
 import os
 import queue
+import sys
 import threading
 import time
 from tkinter import filedialog, messagebox
@@ -323,6 +324,46 @@ def run_gui(sb, theme="light", tray_only=False):
     ctk.CTkLabel(cr, text="", image=ic("clock", 16, _rgb(T["muted"]))).pack(side="left", padx=(12, 4))
     copy_time = ctk.StringVar(value=cfg["copy_time"])
     entry(cr, copy_time, 64).pack(side="left")
+    nr = ctk.CTkFrame(c3, fg_color="transparent")
+    nr.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(10, 0))
+    muted(nr, "Название копии").pack(side="left")
+    prefix_var = ctk.StringVar(value=cfg.get("name_prefix", sb.PREFIX))
+    entry(nr, prefix_var, 150).pack(side="left", padx=10)
+    name_preview = muted(nr, "")
+    name_preview.pack(side="left")
+
+    def upd_preview(*_):
+        name_preview.configure(text="папка копии: %s" % sb.copy_name({"name_prefix": prefix_var.get().strip()},
+                                                                      dt.date.today().isoformat()))
+    prefix_var.trace_add("write", upd_preview)
+    upd_preview()
+    sub_var = ctk.BooleanVar(value=bool(cfg.get("source_subfolder")))
+    check(c3, "Создавать папку источника в копии (иначе папки лежат сразу в копии)", sub_var
+          ).grid(row=3, column=0, columnspan=4, sticky="w", pady=(10, 0))
+    muted(c3, "Журналы в").grid(row=4, column=0, sticky="w", pady=(10, 0))
+    logdir_var = ctk.StringVar(value=cfg.get("log_dir", ""))
+    entry(c3, logdir_var).grid(row=4, column=1, sticky="ew", padx=10, pady=(10, 0))
+    log_preview = muted(c3, "")
+    log_preview.grid(row=5, column=1, columnspan=3, sticky="w", padx=10)
+
+    def upd_logs(*_):
+        if logdir_var.get().strip():
+            log_preview.configure(text="журналы пишутся в эту папку")
+        else:
+            d = sb.norm(dest_var.get())
+            log_preview.configure(text="пусто = по умолчанию: " + (os.path.join(d, "logs") if d else
+                                                                   "папка logs внутри «Бэкап в»"))
+    logdir_var.trace_add("write", upd_logs)
+    dest_var.trace_add("write", upd_logs)
+    upd_logs()
+    lb = ctk.CTkFrame(c3, fg_color="transparent")
+    lb.grid(row=4, column=2, columnspan=2, sticky="w", pady=(10, 0))
+    button(lb, "Обзор", lambda: browse(logdir_var, "Куда писать журналы"), "folder").pack(side="left")
+
+    def default_logs():
+        logdir_var.set("")
+        root.focus_set()
+    button(lb, "По умолчанию", default_logs).pack(side="left", padx=(8, 0))
 
     # ---------- 4. ЧТО АРХИВИРОВАТЬ
     c4 = card(3, "4. Что архивировать", "box")
@@ -709,6 +750,12 @@ def run_gui(sb, theme="light", tray_only=False):
         cfg["copy_schedule"] = copy_sched.get()
         cfg["copy_days"] = copy_days()
         cfg["copy_time"] = parse_time(copy_time, "копирования")
+        prefix = prefix_var.get().strip()
+        if any(ch in sb.BAD_NAME_CHARS for ch in prefix):
+            raise ValueError("В названии копии нельзя использовать символы %s" % " ".join(sb.BAD_NAME_CHARS))
+        cfg["name_prefix"] = prefix
+        cfg["source_subfolder"] = sub_var.get()
+        cfg["log_dir"] = sb.norm(logdir_var.get())
         cfg["archive_enabled"] = arch_on.get()
         cfg["archive_mode"] = mode_var.get()
         cfg["archive_weekday"] = sb.DAYS_FULL.index(wd_var.get())
@@ -832,11 +879,63 @@ def run_gui(sb, theme="light", tray_only=False):
         root.after(200, poll)
 
     def open_logs():
-        p = os.path.join(sb.norm(dest_var.get()), "logs") if dest_var.get().strip() else ""
+        p = sb.log_dir(dict(cfg, dest=sb.norm(dest_var.get()), log_dir=sb.norm(logdir_var.get())))
         if p and os.path.isdir(p) and os.name == "nt":
             os.startfile(p)
         else:
-            messagebox.showinfo("Журналы", "Журналов пока нет. Они появятся в папке logs внутри «Бэкап в».")
+            messagebox.showinfo("Журналы", "Журналов пока нет. Они появятся в папке:\n%s" % (p or "logs внутри «Бэкап в»"))
+
+    # колесо мыши: над списком папок крутится список, а не всё окно
+    def scroll(canvas, e):
+        if canvas is None or canvas.yview() == (0.0, 1.0):
+            return
+        num = getattr(e, "num", 0)
+        if num == 4:
+            n = -30
+        elif num == 5:
+            n = 30
+        elif sys.platform.startswith("win"):
+            n = -int(e.delta / 6)
+        else:
+            n = -e.delta
+        canvas.yview("scroll", n, "units")
+
+    def under(e, box):
+        w = root.winfo_containing(e.x_root, e.y_root)
+        while w is not None:
+            if w is box:
+                return True
+            w = getattr(w, "master", None)
+        return False
+
+    def global_wheel(e):
+        try:
+            if e.widget.winfo_class() == "Text":  # журнал крутится сам
+                return
+        except Exception:
+            pass
+        for box in (src_box, fold_box):
+            if under(e, box):
+                scroll(getattr(box, "_parent_canvas", None), e)
+                return "break"
+        scroll(getattr(body, "_parent_canvas", None), e)
+        return "break"
+
+    for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+        root.bind_all(seq, global_wheel)  # заменяет обработчики customtkinter, которые крутили всё сразу
+
+    def drop_focus(e):
+        w = e.widget
+        try:
+            cls = w.winfo_class()
+        except Exception:
+            return
+        if cls not in ("Entry", "Text", "TEntry", "TCombobox"):
+            try:
+                w.winfo_toplevel().focus_set()
+            except Exception:
+                pass
+    root.bind_all("<Button-1>", drop_focus, add="+")
 
     copy_btn = button(bar_in, "Копировать сейчас", lambda: start(sb.run_copy, sb.check_copy_config), "play", primary=True)
     copy_btn.pack(side="left")
