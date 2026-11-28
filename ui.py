@@ -368,6 +368,13 @@ def run_gui(sb, theme="light", tray_only=False):
             d = sb.norm(dest_var.get())
             log_preview.configure(text="пусто = по умолчанию: " + (os.path.join(d, "logs") if d else
                                                                    "папка logs внутри «Бэкап в»"))
+    lk = ctk.CTkFrame(c3, fg_color="transparent")
+    lk.grid(row=6, column=1, columnspan=3, sticky="w", padx=10, pady=(8, 0))
+    muted(lk, "Хранить журналы").pack(side="left")
+    logdays_var = ctk.StringVar(value=str(cfg.get("log_keep_days", 30)))
+    entry(lk, logdays_var, 46).pack(side="left", padx=6)
+    muted(lk, "дн.").pack(side="left")
+    button(lk, "Очистить журналы", lambda: clear_logs(), "minus").pack(side="left", padx=(14, 0))
     logdir_var.trace_add("write", upd_logs)
     dest_var.trace_add("write", upd_logs)
     upd_logs()
@@ -424,16 +431,20 @@ def run_gui(sb, theme="light", tray_only=False):
         date_var.set(cur[0] if cur else (sb.fmt_date(cfg["archive_date"]) + "  (нет на диске)"
                                          if cfg["archive_date"] else "выберите копию"))
 
+    inc_on = ctk.BooleanVar(value=bool(cfg.get("archive_incomplete")))
+    check(c4, "Архивировать и неполные копии (с ошибками копирования)", inc_on).grid(
+        row=4, column=0, columnspan=3, sticky="w", pady=(10, 0))
     ar = ctk.CTkFrame(c4, fg_color="transparent")
-    ar.grid(row=4, column=0, columnspan=3, sticky="w", pady=(10, 0))
+    ar.grid(row=6, column=0, columnspan=3, sticky="w", pady=(10, 0))
     arch_sched = ctk.BooleanVar(value=cfg["archive_schedule"])
     check(ar, "По расписанию", arch_sched).pack(side="left", padx=(0, 10))
     arch_days = chips(ar, cfg["archive_days"])
     ctk.CTkLabel(ar, text="", image=ic("clock", 16, _rgb(T["muted"]))).pack(side="left", padx=(12, 4))
     arch_time = ctk.StringVar(value=cfg["archive_time"])
     entry(ar, arch_time, 64).pack(side="left")
-    muted(c4, "Если в это время идёт копирование, архивация дождётся его конца. Неполные копии не архивируются."
-          ).grid(row=5, column=0, columnspan=3, sticky="w", pady=(8, 0))
+    muted(c4, "Если в это время идёт копирование, архивация дождётся его конца. Неполные копии архивируются, только "
+              "если отмечено выше; рядом с таким архивом в _ГОТОВО.txt будет пометка и список не скопированных файлов.",
+          wraplength=820).grid(row=7, column=0, columnspan=3, sticky="w", pady=(8, 0))
 
     # ---------- 5. КУДА ОТПРАВИТЬ АРХИВ
     c5 = card(4, "5. Куда отправить архив", "send")
@@ -797,8 +808,13 @@ def run_gui(sb, theme="light", tray_only=False):
         cfg["name_prefix"] = prefix
         cfg["source_subfolder"] = sub_var.get()
         cfg["log_dir"] = sb.norm(logdir_var.get())
+        try:
+            cfg["log_keep_days"] = max(1, int(logdays_var.get()))
+        except ValueError:
+            raise ValueError("Число дней хранения журналов должно быть целым числом.")
         cfg["archive_enabled"] = arch_on.get()
         cfg["archive_mode"] = mode_var.get()
+        cfg["archive_incomplete"] = inc_on.get()
         cfg["archive_weekday"] = sb.DAYS_FULL.index(wd_var.get())
         if date_var.get() in date_map:
             cfg["archive_date"] = date_map[date_var.get()]
@@ -868,6 +884,19 @@ def run_gui(sb, theme="light", tray_only=False):
         if problems:
             messagebox.showwarning("Нельзя запустить", "• " + "\n• ".join(problems))
             return
+        snapshot = json.loads(json.dumps(cfg))
+        if job is sb.run_archive and not snapshot.get("archive_incomplete"):
+            st = sb.load_state()
+            date, _ = sb.choose_copy(snapshot, st)
+            if not date:
+                bad, _ = sb.choose_copy(dict(snapshot, archive_incomplete=True), st)
+                if bad:
+                    n = st["copies"].get(bad, {}).get("failed_count")
+                    if not messagebox.askyesno(
+                            "Неполная копия", "Копия за %s неполная%s.\nВсё равно архивировать?" % (
+                                sb.fmt_date(bad), " (не скопировано файлов: %d)" % n if n else ""), icon="warning"):
+                        return
+                    snapshot["archive_incomplete"] = True  # только на этот раз
         stop.clear()
         log_txt.configure(state="normal")
         log_txt.delete("1.0", "end")
@@ -875,7 +904,6 @@ def run_gui(sb, theme="light", tray_only=False):
         for b in (copy_btn, arch_btn):
             b.configure(state="disabled")
         stop_btn.configure(state="normal")
-        snapshot = json.loads(json.dumps(cfg))
         worker["t"] = threading.Thread(
             target=lambda: msgs.put(("done", job(snapshot, lambda s: msgs.put(("log", s)), stop))), daemon=True)
         worker["t"].start()
@@ -919,6 +947,29 @@ def run_gui(sb, theme="light", tray_only=False):
         except queue.Empty:
             pass
         root.after(200, poll)
+
+    def clear_logs():
+        if not ask_password("Введите пароль, чтобы удалить журналы"):
+            return
+        tmp_cfg = dict(cfg, dest=sb.norm(dest_var.get()), log_dir=sb.norm(logdir_var.get()))
+        folder = sb.log_dir(tmp_cfg)
+        if not messagebox.askyesno("Очистить журналы", "Удалить все журналы программы в папке\n%s?\n\n"
+                                   "Другие файлы в этой папке не удаляются." % folder, icon="warning"):
+            return
+
+        def work():
+            lock = sb.try_lock()
+            if not lock:
+                msgs.put(("log", "Идёт копирование или архивация: журналы удалю, когда они закончатся."))
+                while not lock:
+                    time.sleep(5)
+                    lock = sb.try_lock()
+            try:
+                n = sb.cleanup_logs(tmp_cfg, everything=True)
+                msgs.put(("log", "Журналы удалены: %d файлов." % n))
+            finally:
+                sb.release_lock(lock)
+        threading.Thread(target=work, daemon=True).start()
 
     def open_logs():
         p = sb.log_dir(dict(cfg, dest=sb.norm(dest_var.get()), log_dir=sb.norm(logdir_var.get())))

@@ -409,3 +409,77 @@ def test_failed_files_listed_in_error_log(env, monkeypatch):
     errs = (tmp / "BACKUPS" / "logs" / sb.ERRORS_FILE).read_text(encoding="utf-8-sig")
     assert "a.gsheet" in errs and "Incorrect function" in errs and "Отчёт.xlsx" in errs
     assert errs.count("a.gsheet") == 1
+
+
+def test_archive_incomplete_when_allowed(env):
+    tmp, cfg = env
+    fake_copy(tmp, days_ago(2))
+    fake_copy(tmp, days_ago(1), status="ОШИБКА")
+    sb.update_state(lambda st: st["copies"][days_ago(1)].update(
+        failed_count=2, failed=[["G:\\My Drive\\HR\\a.gsheet", "Incorrect function. (код 1)"]]))
+    assert sb.choose_copy(cfg, sb.load_state())[0] == days_ago(2)       # по умолчанию только удачные
+    cfg["archive_incomplete"] = True
+    assert sb.choose_copy(cfg, sb.load_state())[0] == days_ago(1)
+    cfg.update(archive_mode="date", archive_date=days_ago(1))
+    assert sb.choose_copy(cfg, sb.load_state())[0] == days_ago(1)
+    assert sb.run_archive(cfg, lambda s: None)
+    d = days_ago(1)
+    out = tmp / "ARCH" / d[:4] / ("full_" + d)
+    assert (out / "My Drive" / "HR.7z").exists()
+    done = (out / sb.DONE_FILE).read_text(encoding="utf-8-sig")
+    assert "неполной" in done and "a.gsheet" in done and "и ещё 1" in done
+    errs = (tmp / "BACKUPS" / "logs" / sb.ERRORS_FILE).read_text(encoding="utf-8-sig")
+    assert "неполная копия" in errs
+
+
+def test_failed_copy_remembers_failed_files(env):
+    tmp, cfg = env
+    cfg["sources"][0]["folders"].append("Missing")
+    assert not sb.run_copy(cfg, lambda s: None)
+    info = sb.load_state()["copies"][TODAY]
+    assert info["failed_count"] == 1 and "Missing" in info["failed"][0][0]
+
+
+def test_all_failed_files_in_error_log(env, monkeypatch):
+    tmp, cfg = env
+    real = sb.run_cmd
+    many = "".join("2026/11/28 23:14:30 ERROR 1 (0x00000001) Copying File G:\\My Drive\\HR\\f%02d.gdoc\r\n"
+                   "Incorrect function.\r\n" % i for i in range(25))
+
+    def fake(args, stop):
+        if args[0] == "robocopy" and args[1].endswith("HR"):
+            log = [a for a in args if a.startswith("/UNILOG+:")][0][9:]
+            with open(log, "ab") as f:
+                f.write(many.encode("utf-16-le"))
+            return 9
+        return real(args, stop)
+    monkeypatch.setattr(sb, "run_cmd", fake)
+    lines = []
+    assert not sb.run_copy(cfg, lines.append)
+    shown = [l for l in lines if "ОШИБКА файла" in l]
+    assert len(shown) == sb.ERRORS_SHOWN and any("и ещё 5" in l for l in lines)
+    errs = (tmp / "BACKUPS" / "logs" / sb.ERRORS_FILE).read_text(encoding="utf-8-sig")
+    assert all("f%02d.gdoc" % i in errs for i in range(25))
+    assert sb.load_state()["copies"][TODAY]["failed_count"] == 25
+
+
+def test_cleanup_logs(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    old, new = days_ago(40), days_ago(1)
+    for n in ("copy_%s_02-00.log" % old, "robocopy_%s_02-00.log" % old, "archive_%s_05-00.log" % new,
+              "copy_%s_02-00.log" % new, "my_notes.txt"):
+        (logs / n).write_text("x")
+    od = dt.datetime.strptime(old, "%Y-%m-%d").strftime("%d.%m.%Y")
+    nd = dt.datetime.strptime(new, "%Y-%m-%d").strftime("%d.%m.%Y")
+    (logs / sb.ERRORS_FILE).write_text("[%s 01:00:00] старая\n[%s 01:00:00] новая\n" % (od, nd), encoding="utf-8-sig")
+    cfg = dict(sb.DEFAULT_CONFIG, log_dir=str(logs), log_keep_days=30)
+    assert sb.cleanup_logs(cfg) == 2
+    names = sorted(p.name for p in logs.iterdir())
+    assert "copy_%s_02-00.log" % new in names and "my_notes.txt" in names
+    assert "copy_%s_02-00.log" % old not in names
+    errs = (logs / sb.ERRORS_FILE).read_text(encoding="utf-8-sig")
+    assert "новая" in errs and "старая" not in errs
+    keep = str(logs / ("copy_%s_02-00.log" % new))
+    assert sb.cleanup_logs(cfg, everything=True, keep=(keep,)) == 2  # archive_ и ошибки.log
+    assert sorted(p.name for p in logs.iterdir()) == sorted(["copy_%s_02-00.log" % new, "my_notes.txt"])

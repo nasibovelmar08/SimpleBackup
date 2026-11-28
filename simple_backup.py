@@ -36,7 +36,7 @@ import sys
 import threading
 import time
 
-__version__ = "1.0.7"  # при каждой новой сборке: 1.0.6, 1.0.7, ...
+__version__ = "1.0.8"  # при каждой новой сборке: 1.0.6, 1.0.7, ...
 
 APP_NAME = "SimpleBackup"
 TASK_COPY = "SimpleBackup-Copy"
@@ -98,6 +98,7 @@ DEFAULT_CONFIG = {
     "name_prefix": PREFIX,       # название копии: <name_prefix>ГГГГ-ММ-ДД
     "source_subfolder": False,   # True: <копия>\<источник>\<папка>; False: <копия>\<папка>
     "log_dir": "",               # пусто = <Бэкап в>\logs
+    "log_keep_days": 30,         # журналы старше N дней удаляются после каждого запуска
     "keep_days": 7,
     "copy_schedule": False,
     "copy_days": [0, 1, 2, 3, 4, 5, 6],   # 0 = понедельник
@@ -107,6 +108,7 @@ DEFAULT_CONFIG = {
     "archive_mode": "latest",    # latest | weekday | date
     "archive_weekday": 4,        # для weekday: 4 = пятница
     "archive_date": "",          # для date: ГГГГ-ММ-ДД
+    "archive_incomplete": False, # архивировать и неполные копии (с ошибками копирования)
     "archive_schedule": False,
     "archive_days": [5],
     "archive_time": "05:00",
@@ -284,26 +286,38 @@ def good_copies(cfg, state):
     return [d for d in copies_on_disk(cfg, state) if state["copies"].get(d, {}).get("status") == "OK"]
 
 
+def is_good(state, date):
+    return state["copies"].get(date, {}).get("status") == "OK"
+
+
 def choose_copy(cfg, state):
-    """Какую копию архивировать. Возвращает (дата или None, пояснение)."""
-    ok = good_copies(cfg, state)
+    """Какую копию архивировать. Возвращает (дата или None, пояснение).
+    archive_incomplete: неполные копии (с ошибками копирования) тоже подходят."""
+    any_ = bool(cfg.get("archive_incomplete"))
+    if any_:
+        ok = [d for d in copies_on_disk(cfg, state)
+              if state["copies"].get(d, {}).get("status") != "ВЫПОЛНЯЕТСЯ"]
+        word = ""
+    else:
+        ok = good_copies(cfg, state)
+        word = "удачная "
     mode = cfg["archive_mode"]
     if mode == "weekday":
         wd = int(cfg["archive_weekday"])
         cand = [d for d in ok if dt.datetime.strptime(d, "%Y-%m-%d").weekday() == wd]
         if not cand:
-            return None, "нет удачной копии за %s" % DAYS_FULL[wd]
-        return cand[-1], "последняя удачная копия за %s" % DAYS_FULL[wd]
+            return None, "нет %sкопии за %s" % ("удачной " if word else "", DAYS_FULL[wd])
+        return cand[-1], "последняя %sкопия за %s" % (word, DAYS_FULL[wd])
     if mode == "date":
         d = cfg["archive_date"]
         if not d:
             return None, "не выбрана дата копии"
         if d not in ok:
-            return None, "копии за %s нет или она завершилась с ошибкой" % fmt_date(d)
+            return None, ("копии за %s нет" if any_ else "копии за %s нет или она завершилась с ошибкой") % fmt_date(d)
         return d, "выбранная копия"
     if not ok:
-        return None, "нет ни одной удачной копии"
-    return ok[-1], "последняя удачная копия"
+        return None, "нет ни одной %sкопии" % ("удачной " if word else "")
+    return ok[-1], "последняя %sкопия" % word
 
 
 def check_copy_config(cfg):
@@ -359,6 +373,7 @@ class Log:
     def __init__(self, log_dir, kind, sink=None):
         self.sink, self.path, self.robocopy_log, self.errors_path = sink, None, None, None
         self.kind = self.KINDS.get(kind, kind)
+        self.failed = []  # [(путь, причина)] не скопированные файлы и папки
         stamp = dt.datetime.now().strftime("%Y-%m-%d_%H-%M")
         try:
             os.makedirs(log_dir, exist_ok=True)
@@ -380,7 +395,12 @@ class Log:
                     f.write(line + "\n")
             except OSError:
                 pass
-        if self.errors_path and any(m in msg for m in ERROR_MARKERS):
+        if any(m in msg for m in ERROR_MARKERS):
+            self.error_only(msg)
+
+    def error_only(self, msg):
+        """Строка только в ошибки.log (не в окно и не в обычный журнал)."""
+        if self.errors_path:
             # все ошибки и предупреждения ещё и в один общий файл
             try:
                 new = not os.path.exists(self.errors_path)
@@ -389,6 +409,66 @@ class Log:
                                                             self.kind, msg.strip(), os.path.basename(self.path)))
             except OSError:
                 pass
+
+
+LOG_NAME = re.compile(r"^(copy|archive|robocopy)_(\d{4}-\d{2}-\d{2})_\d{2}-\d{2}\.log$")
+
+
+def cleanup_logs(cfg, days=None, keep=(), everything=False):
+    """Удаляет журналы этой программы старше N дней (или все). Другие файлы не трогает.
+    Из ошибки.log убираются строки старше N дней. Возвращает число удалённых файлов."""
+    folder = log_dir(cfg)
+    if not os.path.isdir(folder):
+        return 0
+    days = int(cfg.get("log_keep_days") or 0) if days is None else days
+    if not everything and days <= 0:
+        return 0
+    cutoff = dt.date.today() - dt.timedelta(days=days)
+    keep = {os.path.normcase(os.path.abspath(k)) for k in keep if k}
+    removed = 0
+    for name in os.listdir(folder):
+        full = os.path.join(folder, name)
+        if os.path.normcase(os.path.abspath(full)) in keep:
+            continue
+        m = LOG_NAME.match(name)
+        if m:
+            try:
+                old = dt.datetime.strptime(m.group(2), "%Y-%m-%d").date() < cutoff
+            except ValueError:
+                continue
+            if everything or old:
+                try:
+                    os.remove(full)
+                    removed += 1
+                except OSError:
+                    pass
+        elif name == ERRORS_FILE:
+            try:
+                if everything:
+                    os.remove(full)
+                    removed += 1
+                    continue
+                with open(full, encoding="utf-8-sig") as f:
+                    lines = f.readlines()
+                kept = []
+                for line in lines:
+                    mm = re.match(r"^\[(\d{2})\.(\d{2})\.(\d{4})", line)
+                    if mm and dt.date(int(mm.group(3)), int(mm.group(2)), int(mm.group(1))) < cutoff:
+                        continue
+                    kept.append(line)
+                if len(kept) != len(lines):
+                    with open(full, "w", encoding="utf-8-sig") as f:
+                        f.writelines(kept)
+            except (OSError, ValueError):
+                pass
+    return removed
+
+
+def tidy_logs(cfg, log):
+    try:
+        cleanup_logs(cfg, keep=(log.path, log.robocopy_log, log.errors_path))
+    except Exception as e:
+        log.write("Не удалось удалить старые журналы: %r" % e)
 
 
 def make_log(cfg, kind, sink):
@@ -553,6 +633,7 @@ def copy_folders(cfg, log, stop, dest):
             continue
         if not os.path.isdir(s["path"]):
             log.write("ОШИБКА: источник недоступен: %s" % s["path"])
+            log.failed.append((s["path"], "источник недоступен"))
             errors += 1
             continue
         known = {k.lower() for k in s.get("known", [])} | {f.lower() for f in s["folders"]}
@@ -568,6 +649,7 @@ def copy_folders(cfg, log, stop, dest):
         src = os.path.join(s["path"], folder)
         if not os.path.isdir(src):
             log.write("ОШИБКА: папка не найдена: %s" % src)
+            log.failed.append((src, "папка не найдена"))
             errors += 1
             continue
         if any(same_or_inside(src, x) for x in cfg["exclude_dirs"]):
@@ -595,10 +677,13 @@ def copy_folders(cfg, log, stop, dest):
             log.write("  ОШИБКА robocopy, код %d. Подробности: %s" % (rc, log.robocopy_log))
             errors += 1
             failed = robocopy_errors(log.robocopy_log, offset) if log.robocopy_log else []
+            log.failed += failed
             for path, reason in failed[:ERRORS_SHOWN]:
                 log.write("    ОШИБКА файла: %s — %s" % (path, reason))
+            for path, reason in failed[ERRORS_SHOWN:]:   # остальные — только в ошибки.log
+                log.error_only("    ОШИБКА файла: %s — %s" % (path, reason))
             if len(failed) > ERRORS_SHOWN:
-                log.write("    ОШИБКА: и ещё %d файлов, полный список в журнале robocopy" % (len(failed) - ERRORS_SHOWN))
+                log.write("    ...и ещё %d файлов, все перечислены в %s" % (len(failed) - ERRORS_SHOWN, ERRORS_FILE))
         else:
             log.write("  OK")
     if errors:
@@ -665,6 +750,9 @@ def run_copy(cfg, sink=None, stop=None):
         os.makedirs(backup_dir, exist_ok=True)
         ok = copy_folders(cfg, log, stop, backup_dir)
         info["status"] = "OK" if ok else "ОШИБКА"
+        if not ok:
+            info["failed_count"] = len(log.failed)
+            info["failed"] = [list(x) for x in log.failed[:ERRORS_SHOWN]]
         update_state(lambda st: st["copies"].__setitem__(today, dict(info)))
         if ok:
             ok = cleanup(cfg, log, now.date())
@@ -684,6 +772,8 @@ def run_copy(cfg, sink=None, stop=None):
             update_state(fin)
         update_state(lambda st: st.__setitem__(
             "last_copy", "%s — %s" % (dt.datetime.now().strftime("%d.%m.%Y %H:%M"), "OK" if ok else "ОШИБКА")))
+        if lock:
+            tidy_logs(cfg, log)
         release_lock(lock)
     log.write("ГОТОВО: копирование успешно." if ok else "ГОТОВО С ОШИБКАМИ. Журнал: %s" % log.path)
     return ok
@@ -745,9 +835,19 @@ def archive_copy(cfg, log, stop, date):
     if errors:
         log.write("Архивация завершена с ошибками: %d. Файл %s не создан." % (errors, DONE_FILE))
         return False
+    info = state["copies"].get(date, {})
+    warn = ""
+    if info.get("status") != "OK":
+        n = info.get("failed_count")
+        warn = "ВНИМАНИЕ: копия была неполной%s.\n" % (" (не скопировано: %d)" % n if n else "")
+        for path, reason in info.get("failed", []):
+            warn += "  %s — %s\n" % (path, reason)
+        if n and n > len(info.get("failed", [])):
+            warn += "  и ещё %d, все перечислены в ошибки.log\n" % (n - len(info.get("failed", [])))
+        warn += "\n"
     with open(done, "w", encoding="utf-8-sig") as f:
-        f.write("Архив копии %s полностью готов и проверен.\nСоздан: %s\nПростой Бэкап %s\n\n%s\n" % (
-            fmt_date(date), dt.datetime.now().strftime("%d.%m.%Y %H:%M"), __version__, "\n".join(made)))
+        f.write("Архив копии %s полностью готов и проверен.\nСоздан: %s\nПростой Бэкап %s\n\n%s%s\n" % (
+            fmt_date(date), dt.datetime.now().strftime("%d.%m.%Y %H:%M"), __version__, warn, "\n".join(made)))
     log.write("Архивация успешна, все архивы проверены. Создан %s." % DONE_FILE)
     return True
 
@@ -785,6 +885,10 @@ def run_archive(cfg, sink=None, stop=None, manual=True):
             ok = True
         else:
             log.write("Выбрана копия %s: %s." % (fmt_date(date), why))
+            if not is_good(state, date):
+                n = state["copies"].get(date, {}).get("failed_count")
+                log.write("ВНИМАНИЕ: архивируется неполная копия %s%s." % (
+                    fmt_date(date), " (не скопировано: %d)" % n if n else ""))
             ok = archive_copy(cfg, log, stop, date)
             if ok:
                 stamp = dt.datetime.now().strftime("%d.%m.%Y %H:%M")
@@ -798,6 +902,8 @@ def run_archive(cfg, sink=None, stop=None, manual=True):
     finally:
         update_state(lambda st: st.__setitem__(
             "last_archive", "%s — %s" % (dt.datetime.now().strftime("%d.%m.%Y %H:%M"), "OK" if ok else "ОШИБКА")))
+        if lock:
+            tidy_logs(cfg, log)
         release_lock(lock)
     log.write("ГОТОВО: архивация успешна." if ok else "ГОТОВО С ОШИБКАМИ. Журнал: %s" % log.path)
     return ok
