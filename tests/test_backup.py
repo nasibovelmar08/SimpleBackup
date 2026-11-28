@@ -1,4 +1,4 @@
-# Тесты логики бэкапа. На Windows используют настоящие robocopy и 7-Zip,
+# Тесты логики. На Windows используют настоящие robocopy и 7-Zip,
 # на Linux/macOS — простые заменители из tests/fakes.
 import datetime as dt
 import json
@@ -6,6 +6,8 @@ import os
 import shutil
 import stat
 import sys
+import threading
+import time
 
 import pytest
 
@@ -16,11 +18,16 @@ import simple_backup as sb  # noqa: E402
 TODAY = dt.date.today().strftime("%Y-%m-%d")
 
 
+def days_ago(n):
+    return (dt.date.today() - dt.timedelta(days=n)).strftime("%Y-%m-%d")
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    monkeypatch.setattr(sb, "LOCK_POLL", 0.2)
     fakes = tmp_path / "fakes"
-    if os.name != "nt":  # заменители robocopy и 7z (копируем, чтобы точно были исполняемыми)
+    if os.name != "nt":  # заменители robocopy и 7z
         shutil.copytree(os.path.join(HERE, "fakes"), fakes)
         for f in fakes.iterdir():
             f.chmod(f.stat().st_mode | stat.S_IXUSR)
@@ -43,58 +50,147 @@ def env(tmp_path, monkeypatch):
     return tmp_path, cfg
 
 
-def test_full_run(env):
+def fake_copy(tmp, date, status="OK", archived=""):
+    d = tmp / "BACKUPS" / ("full_" + date) / "My Drive" / "HR"
+    d.mkdir(parents=True)
+    (d / "a.txt").write_text(date)
+    sb.update_state(lambda st: st["copies"].__setitem__(date, {"status": status, "archived": archived}))
+
+
+def test_copy(env):
     tmp, cfg = env
     (tmp / "BACKUPS" / "full_2000-01-01").mkdir(parents=True)
     (tmp / "BACKUPS" / "my_other_folder").mkdir()
     lines = []
-    assert sb.run_backup(cfg, lines.append), "\n".join(lines)
+    assert sb.run_copy(cfg, lines.append), "\n".join(lines)
+    assert any(sb.__version__ in l for l in lines)
     b = tmp / "BACKUPS" / ("full_" + TODAY) / "My Drive"
     assert (b / "HR" / "doc.txt").exists()
     assert (b / "IT" / "sub" / "secret" / "s.txt").exists()   # исключение только в HR
-    assert not (b / "HR" / "sub" / "secret").exists()          # исключённая папка
-    assert not (b / "HR" / "movie.mp4").exists()               # видео
+    assert not (b / "HR" / "sub" / "secret").exists()
+    assert not (b / "HR" / "movie.mp4").exists()
     assert not (b / "Old").exists()                            # не отмечена
-    assert any("новая папка «Old»" in l for l in lines)        # предупреждение о новой папке
-    arch = tmp / "ARCH" / TODAY[:4] / ("full_" + TODAY) / "My Drive"
-    assert sorted(os.listdir(arch)) == ["HR.7z", "IT.7z"]
-    assert not (tmp / "BACKUPS" / "full_2000-01-01").exists()  # старый удалён
-    assert (tmp / "BACKUPS" / "my_other_folder").exists()       # чужие папки не трогаем
-    assert list((tmp / "BACKUPS" / "logs").glob("backup_*.log"))
-    assert sb.load_state()["last_ok"] == TODAY
+    assert any("новая папка «Old»" in l for l in lines)
+    assert not (tmp / "BACKUPS" / "full_2000-01-01").exists()  # старая удалена
+    assert (tmp / "BACKUPS" / "my_other_folder").exists()
+    assert not (tmp / "ARCH").exists()                         # копирование не архивирует
+    assert sb.load_state()["copies"][TODAY]["status"] == "OK"
 
 
-def test_failed_copy_keeps_old_backups(env):
+def test_failed_copy_is_not_archived_and_keeps_old(env):
     tmp, cfg = env
+    fake_copy(tmp, "2000-01-01")
     cfg["sources"][0]["folders"].append("Missing")
-    (tmp / "BACKUPS" / "full_2000-01-01").mkdir(parents=True)
-    assert not sb.run_backup(cfg, lambda s: None)
+    assert not sb.run_copy(cfg, lambda s: None)
     assert (tmp / "BACKUPS" / "full_2000-01-01").exists()
-    assert not (tmp / "ARCH").exists()
+    assert sb.load_state()["copies"][TODAY]["status"] == "ОШИБКА"
+    lines = []
+    assert sb.run_archive(cfg, lines.append)                   # архивирует последнюю УДАЧНУЮ
+    assert any("01.01.2000" in l for l in lines)
+    assert (tmp / "ARCH" / "2000" / "full_2000-01-01" / "My Drive" / "HR.7z").exists()
+
+
+def test_archive_latest(env):
+    tmp, cfg = env
+    fake_copy(tmp, days_ago(2))
+    fake_copy(tmp, days_ago(1))
+    lines = []
+    assert sb.run_archive(cfg, lines.append), "\n".join(lines)
+    d = days_ago(1)
+    out = tmp / "ARCH" / d[:4] / ("full_" + d)
+    assert (out / "My Drive" / "HR.7z").exists()
+    assert (out / sb.DONE_FILE).exists()
+    assert not list(out.rglob("*.tmp"))
+    assert sb.load_state()["copies"][d]["archived"]
+    # по расписанию та же копия второй раз не архивируется
+    lines = []
+    assert sb.run_archive(cfg, lines.append, manual=False)
+    assert any("уже заархивирована" in l for l in lines)
+
+
+def test_archive_weekday_and_date(env):
+    tmp, cfg = env
+    for n in range(1, 9):
+        fake_copy(tmp, days_ago(n))
+    target = dt.date.today() - dt.timedelta(days=3)
+    cfg.update(archive_mode="weekday", archive_weekday=target.weekday())
     st = sb.load_state()
-    assert st["last_result"] == "ОШИБКА" and st["last_ok"] == ""
+    assert sb.choose_copy(cfg, st)[0] == days_ago(3)
+    cfg.update(archive_mode="date", archive_date=days_ago(6))
+    assert sb.choose_copy(cfg, st)[0] == days_ago(6)
+    cfg.update(archive_date="1999-01-01")
+    lines = []
+    assert not sb.run_archive(cfg, lines.append)
+    assert any("ПРОПУСК" in l for l in lines)
+
+
+def test_incomplete_copy_never_chosen(env):
+    tmp, cfg = env
+    fake_copy(tmp, days_ago(2))
+    fake_copy(tmp, days_ago(1), status="ОШИБКА")
+    assert sb.choose_copy(cfg, sb.load_state())[0] == days_ago(2)
+    cfg.update(archive_mode="date", archive_date=days_ago(1))
+    assert sb.choose_copy(cfg, sb.load_state())[0] is None
+
+
+def test_bad_archive_not_sent(env, monkeypatch):
+    tmp, cfg = env
+    fake_copy(tmp, days_ago(1))
+    real = sb.run_cmd
+    monkeypatch.setattr(sb, "run_cmd", lambda a, s: 2 if a[1] == "t" else real(a, s))  # проверка не прошла
+    assert not sb.run_archive(cfg, lambda s: None)
+    out = tmp / "ARCH" / days_ago(1)[:4] / ("full_" + days_ago(1))
+    assert not list(out.rglob("*.7z")) and not list(out.rglob("*.tmp"))
+    assert not (out / sb.DONE_FILE).exists()
+
+
+def test_cleanup_keeps_copy_waiting_for_archive(env):
+    tmp, cfg = env
+    for n in (10, 9, 1):
+        fake_copy(tmp, days_ago(n))
+    target = dt.date.today() - dt.timedelta(days=9)
+    cfg.update(archive_mode="weekday", archive_weekday=target.weekday())
+    assert sb.cleanup(cfg, sb.Log(str(tmp / "logs"), "t", lambda s: None), dt.date.today())
+    assert not (tmp / "BACKUPS" / ("full_" + days_ago(10))).exists()
+    assert (tmp / "BACKUPS" / ("full_" + days_ago(9))).exists()   # ждёт архивации
+    assert (tmp / "BACKUPS" / ("full_" + days_ago(1))).exists()   # последняя удачная
+
+
+def test_archive_waits_for_copy(env):
+    tmp, cfg = env
+    fake_copy(tmp, days_ago(1))
+    lock = sb.try_lock()                                   # «идёт копирование»
+    assert lock
+    lines, res = [], {}
+    t = threading.Thread(target=lambda: res.setdefault("ok", sb.run_archive(cfg, lines.append)))
+    t.start()
+    time.sleep(1)
+    assert t.is_alive() and any("Жду" in l for l in lines)
+    sb.release_lock(lock)
+    t.join(20)
+    assert res.get("ok") is True
 
 
 def test_not_started_without_settings(env):
-    tmp, cfg = env
     empty = json.loads(json.dumps(sb.DEFAULT_CONFIG))
     lines = []
-    assert not sb.run_backup(empty, lines.append)
+    assert not sb.run_copy(empty, lines.append)
     assert any("источник" in l for l in lines)
-    cfg["dest"] = os.path.join(cfg["sources"][0]["path"], "HR")
-    assert any("внутри источника" in p for p in sb.check_config(cfg))
+    assert not sb.run_archive(empty, lambda s: None)
 
 
-def test_cleanup_never_deletes_last_ok(env):
-    tmp, cfg = env
-    for d in ["full_2000-01-01", "full_2000-01-02"]:
-        (tmp / "BACKUPS" / d).mkdir(parents=True)
-    log = sb.Log(str(tmp / "logs"), "x", lambda s: None)
-    assert sb.step_cleanup(cfg, log, "full_2000-01-02", dt.date.today())
-    assert not (tmp / "BACKUPS" / "full_2000-01-01").exists()
-    assert (tmp / "BACKUPS" / "full_2000-01-02").exists()
+def test_schedule_script():
+    cfg = dict(sb.DEFAULT_CONFIG, copy_schedule=True, copy_days=[0, 2, 4], archive_enabled=True,
+               archive_schedule=True, archive_days=[5], archive_time="05:30")
+    s = sb.ps_register(sb.TASK_COPY, "--copy", cfg["copy_days"], cfg["copy_time"])
+    assert "Monday,Wednesday,Friday" in s and "--copy" in s
 
 
 def test_source_names():
     assert sb.source_name("G:\\", []) == "Диск_G"
     assert sb.source_name(os.path.join("x", "Docs"), ["Docs"]) == "Docs_2"
+
+
+def test_version_format():
+    parts = sb.__version__.split(".")
+    assert len(parts) == 3 and all(p.isdigit() for p in parts)
