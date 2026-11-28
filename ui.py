@@ -45,7 +45,7 @@ def run_gui(sb, theme="light", tray_only=False):
             import tkinter as tk
             r = tk.Tk()
             r.withdraw()
-            messagebox.showinfo("Простой Бэкап", "Программа уже запущена. Её значок — в трее, у часов.")
+            messagebox.showinfo(sb.load_config().get("app_title") or sb.APP_TITLE, "Программа уже запущена. Её значок — в трее, у часов.")
             r.destroy()
         return
     cfg = sb.load_config()
@@ -56,7 +56,10 @@ def run_gui(sb, theme="light", tray_only=False):
     root = ctk.CTk(fg_color=T["bg"])
     root.withdraw()  # окно покажем только после проверки пароля
     ico_path = {"p": None}
-    root.title("Простой Бэкап %s" % sb.__version__)
+
+    def app_title():
+        return (cfg.get("app_title") or "").strip() or sb.APP_TITLE
+    root.title(app_title())
     root.geometry("920x900")
     root.minsize(780, 620)
     try:
@@ -113,7 +116,8 @@ def run_gui(sb, theme="light", tray_only=False):
     ctk.CTkLabel(head, text="", image=logo).pack(side="left", padx=(16, 10), pady=12)
     tbox = ctk.CTkFrame(head, fg_color="transparent")
     tbox.pack(side="left")
-    ctk.CTkLabel(tbox, text="Простой Бэкап", font=F(19, True), text_color="#FFFFFF").pack(anchor="w")
+    head_title = ctk.CTkLabel(tbox, text=app_title(), font=F(19, True), text_color="#FFFFFF")
+    head_title.pack(anchor="w")
     ctk.CTkLabel(tbox, text="версия %s" % sb.__version__, font=F(12), text_color="#A9C8B6").pack(anchor="w")
     status_box = ctk.CTkFrame(head, fg_color="transparent")
     status_box.pack(side="right", padx=16)
@@ -257,15 +261,26 @@ def run_gui(sb, theme="light", tray_only=False):
     # ---------- 2. ЧТО ИСКЛЮЧИТЬ
     c2 = card(1, "2. Что исключить", "block")
     c2.grid_columnconfigure(1, weight=1)
-    video_var = ctk.BooleanVar(value=cfg["skip_video"])
-    check(c2, "Видео", video_var).grid(row=0, column=0, sticky="w")
-    ext_var = ctk.StringVar(value=cfg["video_ext"])
-    entry(c2, ext_var).grid(row=0, column=1, columnspan=2, sticky="ew", padx=(10, 0))
-    muted(c2, "Папки").grid(row=1, column=0, sticky="nw", pady=(10, 0))
+    muted(c2, "Типы файлов: отметьте группу, расширения можно поправить").grid(row=0, column=0, columnspan=3,
+                                                                                sticky="w", pady=(0, 4))
+    group_vars = {}
+    for gi, (key, label, _) in enumerate(sb.EXCLUDE_GROUPS, 1):
+        on = ctk.BooleanVar(value=bool(cfg.get("skip_" + key)))
+        ext = ctk.StringVar(value=cfg.get(key + "_ext", ""))
+        check(c2, label, on).grid(row=gi, column=0, sticky="w", pady=2)
+        entry(c2, ext).grid(row=gi, column=1, columnspan=2, sticky="ew", padx=(10, 0), pady=2)
+        group_vars[key] = (on, ext)
+    gr = len(sb.EXCLUDE_GROUPS) + 1
+    muted(c2, "Свои расширения").grid(row=gr, column=0, sticky="w", pady=(8, 0))
+    own_var = ctk.StringVar(value=cfg.get("own_ext", ""))
+    entry(c2, own_var).grid(row=gr, column=1, columnspan=2, sticky="ew", padx=(10, 0), pady=(8, 0))
+    muted(c2, "Через пробел, например: psd dwg mp3. Работают всегда, даже если группа выключена.").grid(
+        row=gr + 1, column=1, columnspan=2, sticky="w", padx=(10, 0))
+    muted(c2, "Папки").grid(row=gr + 2, column=0, sticky="nw", pady=(10, 0))
     excl_box = ctk.CTkFrame(c2, fg_color=T["field"], corner_radius=10)
-    excl_box.grid(row=1, column=1, sticky="ew", padx=(10, 0), pady=(10, 0))
+    excl_box.grid(row=gr + 2, column=1, sticky="ew", padx=(10, 0), pady=(10, 0))
     eb = ctk.CTkFrame(c2, fg_color="transparent")
-    eb.grid(row=1, column=2, sticky="n", padx=(10, 0), pady=(10, 0))
+    eb.grid(row=gr + 2, column=2, sticky="n", padx=(10, 0), pady=(10, 0))
     excl_sel = {"i": None}
 
     def fill_excl():
@@ -458,6 +473,18 @@ def run_gui(sb, theme="light", tray_only=False):
                                          "всё хорошо, жёлтый — идёт бэкап, красный — ошибка. После бэкапа — уведомление.")
     opt_row(3, auto_on, "Запускать вместе с Windows", "Программа стартует сама, сразу в трей, без пароля.")
     button(cP, "Сменить пароль", lambda: change_password(), "lock").grid(row=0, column=1, sticky="e")
+    nm = ctk.CTkFrame(cP, fg_color="transparent")
+    nm.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+    nm.grid_columnconfigure(1, weight=1)
+    muted(nm, "Название программы").grid(row=0, column=0, sticky="w")
+    name_var = ctk.StringVar(value=app_title())
+    entry(nm, name_var).grid(row=0, column=1, sticky="ew", padx=10)
+    muted(nm, "Подсказка в трее").grid(row=1, column=0, sticky="w", pady=(8, 0))
+    tip_var = ctk.StringVar(value=cfg.get("tray_tip", ""))
+    entry(nm, tip_var).grid(row=1, column=1, sticky="ew", padx=10, pady=(8, 0))
+    muted(nm, "Название видно в заголовке окна, на панели задач, в шапке и в уведомлениях. Подсказка видна при "
+              "наведении на значок в трее; пусто = без подсказки.", wraplength=640).grid(
+        row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
     # ---------- журнал
     c6 = card(6, "Журнал", "log")
@@ -488,7 +515,7 @@ def run_gui(sb, theme="light", tray_only=False):
         """fields: [(подпись, скрыть_ввод)]. check_fn(значения) -> текст ошибки или None.
         Возвращает список значений, результат extra-действия или None (окно закрыли)."""
         win = ctk.CTkToplevel(root, fg_color=T["card"])
-        win.title("Простой Бэкап")
+        win.title(app_title())
         win.resizable(False, False)
         win.attributes("-topmost", True)
         if ico_path["p"]:
@@ -605,7 +632,7 @@ def run_gui(sb, theme="light", tray_only=False):
             if fails["n"] >= 5:
                 fails["n"], fails["until"] = 0, time.time() + 30
             return "Неверный пароль."
-        r = dialog("Простой Бэкап", reason, [("Пароль", True)], "Продолжить", chk, extra=("Забыли пароль?", recover))
+        r = dialog(app_title(), reason, [("Пароль", True)], "Продолжить", chk, extra=("Забыли пароль?", recover))
         return bool(r)
 
     def change_password():
@@ -660,12 +687,24 @@ def run_gui(sb, theme="light", tray_only=False):
                 pystray.MenuItem(lambda item: tray_text(), None, enabled=False),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Выход", act("exit")))
-            icon = pystray.Icon("SimpleBackup", art.tray_icon("ok"), "Простой Бэкап", menu)
+            icon = pystray.Icon("SimpleBackup", art.tray_icon("ok"), tray_tip(), menu)
             icon.run_detached()
             tray["icon"] = icon
         except Exception as e:  # трей недоступен: программа работает с обычным окном
             tray["icon"] = None
             msgs.put(("log", "Значок в трее недоступен: %r" % e))
+
+    def tray_tip():
+        return (cfg.get("tray_tip") or "").strip()
+
+    def apply_names():
+        root.title(app_title())
+        head_title.configure(text=app_title())
+        if tray["icon"]:
+            try:
+                tray["icon"].title = tray_tip()
+            except Exception:
+                pass
 
     def stop_tray():
         if tray["icon"]:
@@ -684,14 +723,12 @@ def run_gui(sb, theme="light", tray_only=False):
             status = "busy" if running else ("error" if err else "ok")
             if status != tray["status"]:
                 icon.icon = art.tray_icon(status)
-                icon.title = "Простой Бэкап — " + {"ok": "всё хорошо", "busy": "идёт бэкап",
-                                                     "error": "ошибка, откройте журнал"}[status]
                 tray["status"] = status
             for key, label in (("last_copy", "Копирование"), ("last_archive", "Архивация")):
                 v = st.get(key) or ""
                 if key in seen and v and v != seen[key] and cfg["background"]:
                     try:
-                        icon.notify("%s: %s" % (label, v), "Простой Бэкап")
+                        icon.notify("%s: %s" % (label, v), app_title())
                     except Exception:
                         pass
                 seen[key] = v
@@ -740,8 +777,12 @@ def run_gui(sb, theme="light", tray_only=False):
             raise ValueError("Время %s укажите как ЧЧ:ММ, например 02:00." % what_)
 
     def collect():
-        cfg["skip_video"] = video_var.get()
-        cfg["video_ext"] = ext_var.get().strip()
+        for key, (on, ext) in group_vars.items():
+            cfg["skip_" + key] = on.get()
+            cfg[key + "_ext"] = ext.get().strip()
+        cfg["own_ext"] = own_var.get().strip()
+        cfg["app_title"] = name_var.get().strip() or sb.APP_TITLE
+        cfg["tray_tip"] = tip_var.get().strip()
         cfg["dest"] = sb.norm(dest_var.get())
         try:
             cfg["keep_days"] = max(1, int(days_var.get()))
@@ -793,6 +834,7 @@ def run_gui(sb, theme="light", tray_only=False):
         problems = sb.check_copy_config(cfg) + (sb.check_archive_config(cfg) if cfg["archive_enabled"] else [])
         ok, out = sb.apply_schedule(cfg)
         sb.save_config(cfg)
+        apply_names()
         if not sb.set_autostart(cfg["autostart"]):
             msg_auto = "\n\nНе удалось настроить запуск вместе с Windows."
         else:

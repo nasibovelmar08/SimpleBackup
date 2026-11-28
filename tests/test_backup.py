@@ -325,3 +325,35 @@ def test_tray_icon_colors():
     import art
     for st in ("ok", "busy", "error"):
         assert art.tray_icon(st, 32).size == (32, 32)
+
+
+def test_exclude_groups_and_own_ext(env):
+    tmp, cfg = env
+    src = tmp / "Disk" / "My Drive" / "HR"
+    for n in ("song.mp3", "voice.wav", "img.iso", "Thumbs.db", "~lock.docx", "pic.psd", "keep.docx"):
+        (src / n).write_text("x")
+    assert sb.ext_patterns("mp3, .wav *.ogg thumbs.db ~* mp3") == ["*.mp3", "*.wav", "*.ogg", "thumbs.db", "~*"]
+    cfg.update(skip_audio=False, skip_temp=True, temp_ext="~* Thumbs.db", own_ext="mp3 psd")
+    pats = sb.exclude_patterns(cfg)
+    assert "*.mp4" in pats and "*.mp3" in pats and "*.wav" not in pats and "*.iso" not in pats
+    assert sb.run_copy(cfg, lambda s: None)
+    b = tmp / "BACKUPS" / ("full_" + TODAY) / "HR"
+    assert (b / "keep.docx").exists() and (b / "voice.wav").exists() and (b / "img.iso").exists()
+    for n in ("song.mp3", "pic.psd", "Thumbs.db", "~lock.docx", "movie.mp4"):
+        assert not (b / n).exists(), n
+
+
+def test_errors_go_to_separate_file(env):
+    tmp, cfg = env
+    cfg["sources"][0]["folders"].append("Missing")
+    assert not sb.run_copy(cfg, lambda s: None)
+    errs = (tmp / "BACKUPS" / "logs" / sb.ERRORS_FILE).read_text(encoding="utf-8-sig")
+    assert "Копирование" in errs and "Missing" in errs and "ОШИБКА" in errs
+    assert "OK" not in errs.split("ОШИБКА")[0]                # обычные строки туда не пишутся
+
+
+def test_app_title_defaults():
+    assert sb.DEFAULT_CONFIG["app_title"] == sb.APP_TITLE
+    assert sb.DEFAULT_CONFIG["tray_tip"] == ""
+    assert sb.DEFAULT_CONFIG["skip_video"] is True
+    assert not any(sb.DEFAULT_CONFIG["skip_" + k] for k, _, _ in sb.EXCLUDE_GROUPS[1:])

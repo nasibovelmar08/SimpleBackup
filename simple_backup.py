@@ -35,7 +35,7 @@ import sys
 import threading
 import time
 
-__version__ = "1.0.5"  # при каждой новой сборке: 1.0.6, 1.0.7, ...
+__version__ = "1.0.6"  # при каждой новой сборке: 1.0.6, 1.0.7, ...
 
 APP_NAME = "SimpleBackup"
 TASK_COPY = "SimpleBackup-Copy"
@@ -64,12 +64,30 @@ def state_file():
     return os.path.join(app_dir(), "state.json")
 
 
+# Группы типов файлов, которые можно не копировать: (ключ, название, расширения по умолчанию).
+# В настройках: skip_<ключ> (вкл/выкл) и <ключ>_ext (список, можно править).
+EXCLUDE_GROUPS = [
+    ("video", "Видео", "mp4 avi mkv mov wmv flv mpeg mpg webm m4v 3gp"),
+    ("audio", "Аудио", "mp3 wav flac aac ogg wma m4a"),
+    ("temp", "Временные и служебные", "tmp temp bak ~* thumbs.db desktop.ini"),
+    ("images", "Образы дисков и ВМ", "iso img vhd vhdx vmdk"),
+    ("archives", "Архивы", "zip rar 7z tar gz"),
+    ("installers", "Установщики", "exe msi"),
+    ("raw", "Фото RAW", "cr2 nef arw dng"),
+]
+APP_TITLE = "Простой Бэкап"
+ERRORS_FILE = "ошибки.log"
+ERROR_MARKERS = ("ОШИБК", "НЕ ЗАПУЩЕНО", "ПРОПУСК", "ВНИМАНИЕ", "неполная")
+
 DEFAULT_CONFIG = {
     # [{"path": "G:\\My Drive", "name": "My Drive", "folders": [отмеченные], "known": [все, что видел пользователь]}]
     "sources": [],
     "exclude_dirs": [],          # полные пути папок, которые не копировать
     "skip_video": True,
-    "video_ext": "mp4 avi mkv mov wmv flv mpeg mpg webm m4v 3gp",
+    "video_ext": EXCLUDE_GROUPS[0][2],
+    **{"skip_" + k: False for k, _, _ in EXCLUDE_GROUPS[1:]},
+    **{k + "_ext": ext for k, _, ext in EXCLUDE_GROUPS[1:]},
+    "own_ext": "",               # свои расширения, работают отдельно от групп
     # 3. Куда копировать и когда
     "dest": "",
     "name_prefix": PREFIX,       # название копии: <name_prefix>ГГГГ-ММ-ДД
@@ -91,6 +109,8 @@ DEFAULT_CONFIG = {
     "archive_dest": "",
     "sevenzip": "",              # пусто = найти автоматически
     # 6. Программа
+    "app_title": APP_TITLE,      # название программы в окне, шапке, уведомлениях
+    "tray_tip": "",              # подсказка при наведении на значок в трее; пусто = без подсказки
     "password_enabled": True,
     "tray_enabled": True,
     "background": True,
@@ -329,12 +349,16 @@ def check_archive_config(cfg):
 
 # ---------------------------------------------------------------- журнал
 class Log:
+    KINDS = {"copy": "Копирование", "archive": "Архивация"}
+
     def __init__(self, log_dir, kind, sink=None):
-        self.sink, self.path, self.robocopy_log = sink, None, None
+        self.sink, self.path, self.robocopy_log, self.errors_path = sink, None, None, None
+        self.kind = self.KINDS.get(kind, kind)
         stamp = dt.datetime.now().strftime("%Y-%m-%d_%H-%M")
         try:
             os.makedirs(log_dir, exist_ok=True)
             self.path = os.path.join(log_dir, "%s_%s.log" % (kind, stamp))
+            self.errors_path = os.path.join(log_dir, ERRORS_FILE)
             self.robocopy_log = os.path.join(log_dir, "robocopy_%s.log" % stamp)
         except OSError as e:
             self.write("ВНИМАНИЕ: не удалось создать папку журналов %s: %s" % (log_dir, e))
@@ -349,6 +373,15 @@ class Log:
             try:
                 with open(self.path, "a", encoding="utf-8-sig") as f:
                     f.write(line + "\n")
+            except OSError:
+                pass
+        if self.errors_path and any(m in msg for m in ERROR_MARKERS):
+            # все ошибки и предупреждения ещё и в один общий файл
+            try:
+                new = not os.path.exists(self.errors_path)
+                with open(self.errors_path, "a", encoding="utf-8-sig" if new else "utf-8") as f:
+                    f.write("[%s] %s: %s  (журнал: %s)\n" % (dt.datetime.now().strftime("%d.%m.%Y %H:%M:%S"),
+                                                            self.kind, msg.strip(), os.path.basename(self.path)))
             except OSError:
                 pass
 
@@ -437,11 +470,32 @@ def release_lock(f):
 
 
 # ---------------------------------------------------------------- копирование
+def ext_patterns(text):
+    """«mp3, .wav *.ogg thumbs.db ~*» -> ["*.mp3", "*.wav", "*.ogg", "thumbs.db", "~*"]."""
+    out = []
+    for t in (text or "").replace(",", " ").replace(";", " ").split():
+        t = t.strip()
+        if t.startswith("*."):
+            t = t[2:]
+        t = t.lstrip(".")
+        if not t:
+            continue
+        pat = t if ("." in t or "*" in t or "?" in t or "~" in t) else "*." + t
+        if pat.lower() not in (x.lower() for x in out):
+            out.append(pat)
+    return out
+
+
+def exclude_patterns(cfg):
+    text = [cfg.get(k + "_ext", "") for k, _, _ in EXCLUDE_GROUPS if cfg.get("skip_" + k)]
+    return ext_patterns(" ".join(text + [cfg.get("own_ext", "")]))
+
+
 def copy_folders(cfg, log, stop, dest):
     log.write("Копирование в %s" % dest)
-    exts = []
-    if cfg["skip_video"]:
-        exts = ["*." + e.strip(" .*") for e in cfg["video_ext"].replace(",", " ").split() if e.strip(" .*")]
+    exts = exclude_patterns(cfg)
+    if exts:
+        log.write("Не копирую файлы: %s" % " ".join(exts))
     jobs, errors = [], 0
     for s in cfg["sources"]:
         if not s["folders"]:
