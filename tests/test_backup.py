@@ -380,7 +380,8 @@ ROBO_ERR = (
     "Процесс не может получить доступ к файлу.\r\n")
 
 
-def test_robocopy_errors_parsed(tmp_path):
+def test_robocopy_errors_parsed(tmp_path, monkeypatch):
+    monkeypatch.setattr(sb, "_oem_codec", lambda: "cp866")  # как на русской Windows (у сборщика GitHub она английская)
     old = "2026/11/27 10:00:00 ERROR 5 (0x00000005) Copying File G:\\old.txt\r\nAccess is denied.\r\n"
     for enc in ("utf-16-le", "cp866"):
         f = tmp_path / ("r_" + enc + ".log")
