@@ -1,15 +1,17 @@
 # -*- coding: utf-8 -*-
-"""Окно программы «Простой Бэкап» (customtkinter): тёмно-зелёная тема, скруглённые элементы."""
+"""Окно программы «Простой Бэкап» (customtkinter): окно, пароль, трей, работа в фоне."""
 import datetime as dt
 import json
 import os
 import queue
 import threading
+import time
 from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
 import art
+import security
 
 THEMES = {
     "dark": dict(
@@ -30,12 +32,29 @@ THEMES = {
 FONT = "Segoe UI" if os.name == "nt" else "DejaVu Sans"
 
 
-def run_gui(sb, theme="light"):
-    """sb — модуль simple_backup (передаётся, чтобы не импортировать его второй раз)."""
+def run_gui(sb, theme="light", tray_only=False):
+    """
+    sb — модуль simple_backup (передаётся, чтобы не импортировать его второй раз).
+    tray_only — запуск вместе с Windows: сразу в трей, без окна и без пароля.
+    """
     T = THEMES[theme]
-    ctk.set_appearance_mode(T["mode"])
+    gui_lock = sb.try_lock("gui.lock")  # программа с окном/треем запущена только один раз
+    if gui_lock is None:
+        if not tray_only:
+            import tkinter as tk
+            r = tk.Tk()
+            r.withdraw()
+            messagebox.showinfo("Простой Бэкап", "Программа уже запущена. Её значок — в трее, у часов.")
+            r.destroy()
+        return
     cfg = sb.load_config()
+    if tray_only and cfg["_status"] != "ok":
+        sb.release_lock(gui_lock)
+        return
+    ctk.set_appearance_mode(T["mode"])
     root = ctk.CTk(fg_color=T["bg"])
+    root.withdraw()  # окно покажем только после проверки пароля
+    ico_path = {"p": None}
     root.title("Простой Бэкап %s" % sb.__version__)
     root.geometry("920x900")
     root.minsize(780, 620)
@@ -45,6 +64,7 @@ def run_gui(sb, theme="light"):
             os.makedirs(sb.app_dir(), exist_ok=True)
             art.save_ico(ico)
             root.iconbitmap(ico)
+            ico_path["p"] = ico
         else:
             from PIL import ImageTk
             root._icon_ref = ImageTk.PhotoImage(art.app_icon(64))
@@ -377,8 +397,29 @@ def run_gui(sb, theme="light"):
         seven_lbl.configure(text="✓ 7-Zip найден" if ok else "✗ 7-Zip не найден",
                             text_color=T["accent"] if ok else T["danger"])
 
+    # ---------- 6. ПРОГРАММА
+    cP = card(5, "6. Программа", "lock")
+    cP.grid_columnconfigure(0, weight=1)
+    pw_on = ctk.BooleanVar(value=cfg["password_enabled"])
+    tray_on = ctk.BooleanVar(value=cfg["tray_enabled"])
+    bg_on = ctk.BooleanVar(value=cfg["background"])
+    auto_on = ctk.BooleanVar(value=cfg["autostart"])
+
+    def opt_row(r, var, text, note):
+        check(cP, text, var).grid(row=r * 2, column=0, sticky="w", pady=(8 if r else 0, 0))
+        muted(cP, note, wraplength=640).grid(row=r * 2 + 1, column=0, columnspan=2, sticky="w", padx=(32, 0))
+
+    opt_row(0, pw_on, "Пароль", "Спрашивается при открытии окна (и из трея), при запуске копирования или архивации "
+                                "вручную, при выходе и при отключении автозапуска. Бэкапы по расписанию идут без пароля.")
+    opt_row(1, tray_on, "Сворачивать в трей", "Кнопка «свернуть» прячет окно в трей (значок у часов). "
+                                              "Меню значка: открыть, копировать, архивировать, выход.")
+    opt_row(2, bg_on, "Работать в фоне", "Крестик не закрывает программу, она остаётся в трее. Цвет значка: зелёный — "
+                                         "всё хорошо, жёлтый — идёт бэкап, красный — ошибка. После бэкапа — уведомление.")
+    opt_row(3, auto_on, "Запускать вместе с Windows", "Программа стартует сама, сразу в трей, без пароля.")
+    button(cP, "Сменить пароль", lambda: change_password(), "lock").grid(row=0, column=1, sticky="e")
+
     # ---------- журнал
-    c6 = card(5, "Журнал", "log")
+    c6 = card(6, "Журнал", "log")
     log_txt = ctk.CTkTextbox(c6, height=150, fg_color=T["log_bg"], text_color=T["log_text"], corner_radius=10,
                              font=ctk.CTkFont(family="Consolas" if os.name == "nt" else "DejaVu Sans Mono", size=12))
     log_txt.pack(fill="x")
@@ -398,6 +439,252 @@ def run_gui(sb, theme="light"):
     msgs = queue.Queue()
     stop = threading.Event()
     worker = {"t": None}
+    dlg = {"open": 0}
+    logo_big = ctk.CTkImage(light_image=art.app_icon(128), dark_image=art.app_icon(128), size=(64, 64))
+
+    # ---------- окна ввода кода и пароля
+    def dialog(title, subtitle, fields, ok_text, check_fn, extra=None, show_value=None):
+        """fields: [(подпись, скрыть_ввод)]. check_fn(значения) -> текст ошибки или None.
+        Возвращает список значений, результат extra-действия или None (окно закрыли)."""
+        win = ctk.CTkToplevel(root, fg_color=T["card"])
+        win.title("Простой Бэкап")
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+        if ico_path["p"]:
+            win.after(250, lambda: win.iconbitmap(ico_path["p"]))
+        res = {"v": None, "extra": False}
+        ctk.CTkLabel(win, text="", image=logo_big).pack(pady=(22, 6))
+        ctk.CTkLabel(win, text=title, font=F(18, True), text_color=T["text"]).pack(padx=30)
+        if subtitle:
+            ctk.CTkLabel(win, text=subtitle, font=F(12), text_color=T["muted"], wraplength=320,
+                         justify="center").pack(padx=30, pady=(4, 10))
+        vars_, entries = [], []
+        for label, secret in fields:
+            ctk.CTkLabel(win, text=label, font=F(12), text_color=T["muted"]).pack(anchor="w", padx=30)
+            v = ctk.StringVar()
+            e = ctk.CTkEntry(win, textvariable=v, show="•" if secret else "", width=320, height=36, corner_radius=8,
+                             fg_color=T["field"], border_color=T["border"], text_color=T["text"], font=F(14))
+            e.pack(padx=30, pady=(2, 8))
+            vars_.append(v)
+            entries.append(e)
+        if show_value:
+            v = ctk.StringVar(value=show_value)
+            ctk.CTkEntry(win, textvariable=v, width=320, height=44, corner_radius=8, justify="center",
+                         fg_color=T["field"], border_color=T["accent"], text_color=T["text"],
+                         font=ctk.CTkFont(family="Consolas" if os.name == "nt" else "DejaVu Sans Mono",
+                                          size=20, weight="bold")).pack(padx=30, pady=(2, 8))
+        err = ctk.CTkLabel(win, text="", text_color=T["danger"], font=F(12), wraplength=320)
+        err.pack(padx=30)
+
+        def ok(*_):
+            vals = [v.get() for v in vars_]
+            e = check_fn(vals) if check_fn else None
+            if e:
+                err.configure(text=e)
+                return
+            res["v"] = vals
+            win.destroy()
+
+        button(win, ok_text, ok, "play", primary=True, width=320).pack(padx=30, pady=(4, 6))
+        if extra:
+            ctk.CTkButton(win, text=extra[0], command=lambda: (res.__setitem__("extra", True), win.destroy()),
+                          fg_color="transparent", hover_color=T["btn_hover"], text_color=T["muted"],
+                          font=F(12)).pack(pady=(0, 16))
+        else:
+            ctk.CTkLabel(win, text="").pack(pady=2)
+        win.bind("<Return>", ok)
+        win.protocol("WM_DELETE_WINDOW", win.destroy)
+
+        def focus():
+            win.update_idletasks()
+            w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+            win.geometry("+%d+%d" % ((win.winfo_screenwidth() - w) // 2, (win.winfo_screenheight() - h) // 3))
+            win.lift()
+            win.focus_force()
+            if entries:
+                entries[0].focus_set()
+        win.after(200, focus)
+        dlg["open"] += 1
+        try:
+            win.grab_set()
+        except Exception:
+            pass
+        root.wait_window(win)
+        dlg["open"] -= 1
+        if res["extra"] and extra:
+            return extra[1]()
+        return res["v"]
+
+    def check_new_pw(a, b):
+        if len(a) < 4:
+            return "Пароль должен быть не короче 4 символов."
+        if a != b:
+            return "Пароли не совпадают."
+        return None
+
+    def show_recovery(code):
+        dialog("Код восстановления", "Запишите этот код и храните отдельно от компьютера. Он нужен, если вы "
+               "забудете пароль. Больше программа его не покажет.", [], "Я записал код", None, show_value=code)
+
+    def set_new_password(pw):
+        cfg["password"] = security.make_secret(pw)
+        code = security.new_recovery_code()
+        cfg["recovery"] = security.make_secret(code)
+        sb.save_config(cfg)
+        show_recovery(code)
+
+    def recover():
+        def chk(vals):
+            if not security.check_recovery(vals[0], cfg.get("recovery")):
+                return "Неверный код восстановления."
+            return check_new_pw(vals[1], vals[2])
+        r = dialog("Восстановление пароля", "Введите код восстановления, который программа показала при установке, "
+                   "и новый пароль.", [("Код восстановления", False), ("Новый пароль", True),
+                                        ("Повторите пароль", True)], "Сменить пароль", chk)
+        if not r:
+            return False
+        set_new_password(r[1])
+        return True
+
+    fails = {"n": 0, "until": 0.0}
+
+    def ask_password(reason, force=False):
+        """True, если пароль верный (или пароль выключен)."""
+        if not cfg.get("password") or not (cfg.get("password_enabled") or force):
+            return True
+
+        def chk(vals):
+            left = fails["until"] - time.time()
+            if left > 0:
+                return "Слишком много попыток. Подождите %d сек." % (left + 1)
+            if security.check_secret(vals[0], cfg["password"]):
+                fails["n"] = 0
+                return None
+            fails["n"] += 1
+            if fails["n"] >= 5:
+                fails["n"], fails["until"] = 0, time.time() + 30
+            return "Неверный пароль."
+        r = dialog("Простой Бэкап", reason, [("Пароль", True)], "Продолжить", chk, extra=("Забыли пароль?", recover))
+        return bool(r)
+
+    def change_password():
+        def chk(vals):
+            if not security.check_secret(vals[0], cfg.get("password")):
+                return "Текущий пароль неверный."
+            return check_new_pw(vals[1], vals[2])
+        r = dialog("Смена пароля", "", [("Текущий пароль", True), ("Новый пароль", True), ("Повторите пароль", True)],
+                   "Сменить пароль", chk)
+        if r:
+            set_new_password(r[1])
+
+    def install(reason):
+        def chk(vals):
+            if not security.check_install_code(vals[0]):
+                return "Неверный код установки."
+            return check_new_pw(vals[1], vals[2])
+        r = dialog("Установка программы", reason, [("Код установки", False), ("Придумайте пароль", True),
+                                                    ("Повторите пароль", True)], "Установить", chk)
+        if not r:
+            return False
+        cfg["machine"] = security.machine_id()
+        cfg["password_enabled"] = True
+        pw_on.set(True)
+        set_new_password(r[1])
+        return True
+
+    # ---------- трей
+    tray = {"icon": None, "status": None}
+    seen = {}
+
+    def tray_wanted():
+        return cfg["tray_enabled"] or cfg["background"] or cfg["autostart"] or tray_only
+
+    def tray_text():
+        st = sb.load_state()
+        return "Копирование: %s" % (st.get("last_copy") or "ещё не было")
+
+    def start_tray():
+        if tray["icon"] or not tray_wanted():
+            return
+        try:
+            import pystray
+
+            def act(name):
+                return lambda icon, item: msgs.put(("tray", name))
+            menu = pystray.Menu(
+                pystray.MenuItem("Открыть", act("open"), default=True),
+                pystray.MenuItem("Копировать сейчас", act("copy")),
+                pystray.MenuItem("Архивировать сейчас", act("archive")),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem(lambda item: tray_text(), None, enabled=False),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem("Выход", act("exit")))
+            icon = pystray.Icon("SimpleBackup", art.tray_icon("ok"), "Простой Бэкап", menu)
+            icon.run_detached()
+            tray["icon"] = icon
+        except Exception as e:  # трей недоступен: программа работает с обычным окном
+            tray["icon"] = None
+            msgs.put(("log", "Значок в трее недоступен: %r" % e))
+
+    def stop_tray():
+        if tray["icon"]:
+            try:
+                tray["icon"].stop()
+            except Exception:
+                pass
+            tray["icon"] = None
+
+    def monitor():
+        icon = tray["icon"]
+        if icon:
+            st = sb.load_state()
+            running = sb.is_busy() or bool(worker["t"] and worker["t"].is_alive())
+            err = any("ОШИБКА" in (st.get(k) or "") for k in ("last_copy", "last_archive"))
+            status = "busy" if running else ("error" if err else "ok")
+            if status != tray["status"]:
+                icon.icon = art.tray_icon(status)
+                icon.title = "Простой Бэкап — " + {"ok": "всё хорошо", "busy": "идёт бэкап",
+                                                     "error": "ошибка, откройте журнал"}[status]
+                tray["status"] = status
+            for key, label in (("last_copy", "Копирование"), ("last_archive", "Архивация")):
+                v = st.get(key) or ""
+                if key in seen and v and v != seen[key] and cfg["background"]:
+                    try:
+                        icon.notify("%s: %s" % (label, v), "Простой Бэкап")
+                    except Exception:
+                        pass
+                seen[key] = v
+        root.after(5000, monitor)
+
+    def show_window():
+        if root.state() == "normal":
+            root.lift()
+            return
+        if not ask_password("Введите пароль, чтобы открыть программу"):
+            return
+        root.deiconify()
+        root.lift()
+        root.focus_force()
+
+    def hide_to_tray():
+        if tray["icon"]:
+            root.withdraw()
+
+    def quit_app():
+        stop.set()
+        if worker["t"] and worker["t"].is_alive():
+            worker["t"].join(timeout=15)
+        stop_tray()
+        sb.release_lock(gui_lock)
+        root.destroy()
+
+    def request_exit():
+        if not ask_password("Введите пароль, чтобы закрыть программу"):
+            return
+        if worker["t"] and worker["t"].is_alive():
+            if not messagebox.askyesno("Идёт работа", "Копирование или архивация ещё идёт. Остановить и выйти?"):
+                return
+        quit_app()
 
     def refresh_status():
         st = sb.load_state()
@@ -431,15 +718,26 @@ def run_gui(sb, theme="light"):
         cfg["archive_days"] = arch_days()
         cfg["archive_time"] = parse_time(arch_time, "архивации")
         cfg["archive_dest"] = sb.norm(arch_dest.get())
+        cfg["password_enabled"] = pw_on.get()
+        cfg["background"] = bg_on.get()
+        cfg["autostart"] = auto_on.get()
+        if cfg["background"] or cfg["autostart"]:  # фон и автозапуск работают через трей
+            tray_on.set(True)
+        cfg["tray_enabled"] = tray_on.get()
         if cfg["archive_enabled"] and not sb.find_7z(cfg):
             if messagebox.askyesno("7-Zip", "7-Zip не найден. Указать путь к 7z.exe?"):
                 p = filedialog.askopenfilename(title="Где 7z.exe?", filetypes=[("7z.exe", "7z.exe")])
                 if p:
                     cfg["sevenzip"] = sb.norm(p)
             refresh_7z()
-        sb.save_json(sb.config_file(), cfg)
+        sb.save_config(cfg)
 
     def save():
+        turning_off = (cfg["password_enabled"] and not pw_on.get()) or (cfg["autostart"] and not auto_on.get())
+        if turning_off and not ask_password("Введите пароль, чтобы выключить пароль или автозапуск", force=True):
+            pw_on.set(cfg["password_enabled"])
+            auto_on.set(cfg["autostart"])
+            return
         try:
             collect()
         except ValueError as e:
@@ -447,18 +745,30 @@ def run_gui(sb, theme="light"):
             return
         problems = sb.check_copy_config(cfg) + (sb.check_archive_config(cfg) if cfg["archive_enabled"] else [])
         ok, out = sb.apply_schedule(cfg)
+        sb.save_config(cfg)
+        if not sb.set_autostart(cfg["autostart"]):
+            msg_auto = "\n\nНе удалось настроить запуск вместе с Windows."
+        else:
+            msg_auto = ""
+        if tray_wanted():
+            start_tray()
+        else:
+            stop_tray()
         msg = "Копирование: %s.\nАрхивация: %s." % (
             sb.schedule_text(cfg["copy_schedule"], cfg["copy_days"], cfg["copy_time"]),
             sb.schedule_text(cfg["archive_schedule"], cfg["archive_days"], cfg["archive_time"])
             if cfg["archive_enabled"] else "выключена")
         if not ok:
             msg += "\n\nНе удалось настроить Планировщик заданий:\n" + out
+        msg += msg_auto
         if problems:
             msg += "\n\nНужно исправить:\n• " + "\n• ".join(problems)
         (messagebox.showinfo if ok else messagebox.showerror)("Сохранено", "Настройки сохранены.\n\n" + msg)
 
     def start(job, checker):
         if worker["t"] and worker["t"].is_alive():
+            return
+        if not ask_password("Введите пароль, чтобы запустить вручную"):
             return
         try:
             collect()
@@ -490,6 +800,28 @@ def run_gui(sb, theme="light"):
                     log_txt.insert("end", val + "\n")
                     log_txt.see("end")
                     log_txt.configure(state="disabled")
+                elif kind == "tray":
+                    if dlg["open"]:
+                        continue  # уже открыто окно ввода пароля
+                    if val == "open":
+                        show_window()
+                    elif val == "copy":
+                        start(sb.run_copy, sb.check_copy_config)
+                    elif val == "archive":
+                        start(sb.run_archive, sb.check_archive_config)
+                    elif val == "exit":
+                        request_exit()
+                elif kind == "sched":
+                    ok, out, exe = val
+                    if ok:
+                        cfg["task_exe"] = exe
+                        sb.save_config(cfg)
+                        msg = "Задачи в Планировщике переключены на эту версию программы:\n%s" % exe
+                    else:
+                        msg = "Не удалось обновить задачи в Планировщике. Нажмите «Сохранить».\n" + out
+                    log_txt.configure(state="normal")
+                    log_txt.insert("end", msg + "\n")
+                    log_txt.configure(state="disabled")
                 else:
                     for b in (copy_btn, arch_btn):
                         b.configure(state="normal")
@@ -517,18 +849,51 @@ def run_gui(sb, theme="light"):
     button(bar_in, "Сохранить", save, "save").pack(side="right", padx=8)
 
     def on_close():
-        if worker["t"] and worker["t"].is_alive():
-            if not messagebox.askyesno("Идёт работа", "Копирование или архивация ещё идёт. Остановить и выйти?"):
-                return
-            stop.set()
-            worker["t"].join(timeout=15)
-        root.destroy()
+        if cfg["background"] and tray["icon"]:
+            hide_to_tray()  # в фоне: крестик прячет окно в трей
+        else:
+            request_exit()
+
+    def on_unmap(event):
+        if event.widget is root and cfg["tray_enabled"] and tray["icon"] and root.state() == "iconic":
+            root.after(50, hide_to_tray)  # «свернуть» прячет окно в трей
 
     root.protocol("WM_DELETE_WINDOW", on_close)
+    root.bind("<Unmap>", on_unmap)
     fill_sources()
     fill_excl()
     refresh_7z()
     refresh_status()
+
+    # ---------- проверка установки и пароля
+    if cfg["_status"] == "new":
+        ok = install("Введите код установки и придумайте пароль. Без кода установки программа не откроется.")
+    elif cfg["_status"] == "tampered":
+        ok = install("Файл настроек изменён вне программы. Введите код установки и задайте пароль, "
+                     "затем проверьте настройки и нажмите «Сохранить».")
+    else:
+        ok = tray_only or ask_password("Введите пароль, чтобы открыть программу")
+    if not ok:
+        sb.release_lock(gui_lock)
+        root.destroy()
+        return
+    if sb.autostart_needs_update(cfg):  # новая версия exe: автозапуск указывает на неё
+        sb.set_autostart(True)
+    start_tray()
+    if tray_only and not tray["icon"]:  # трей не получился: окно только по паролю
+        if not ask_password("Введите пароль, чтобы открыть программу"):
+            sb.release_lock(gui_lock)
+            root.destroy()
+            return
+    if not tray_only or not tray["icon"]:
+        root.deiconify()
+    monitor()
+    if sb.schedule_needs_update(cfg):  # запущена новая версия exe: перенастроить задачи на неё
+        def update_tasks():
+            c = json.loads(json.dumps(cfg))
+            ok, out = sb.apply_schedule(c)
+            msgs.put(("sched", (ok, out, c.get("task_exe", ""))))
+        threading.Thread(target=update_tasks, daemon=True).start()
     poll()
     root.mainloop()
 

@@ -1,4 +1,4 @@
-name: Сборка SimpleBackup.exe
+name: Сборка SimpleBackup
 
 on:
   push:
@@ -45,13 +45,13 @@ jobs:
         run: python -c "import art; art.save_ico('icon.ico')"
 
       - name: Сборка exe
-        run: python -m PyInstaller --onefile --noconsole --name SimpleBackup --icon icon.ico --collect-data customtkinter simple_backup.py
+        run: python -m PyInstaller --onefile --noconsole --name SimpleBackup-${{ env.VERSION }} --icon icon.ico --collect-data customtkinter --hidden-import pystray._win32 simple_backup.py
 
       - name: Упаковка SimpleBackup-${{ env.VERSION }}.zip
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force out | Out-Null
-          Copy-Item dist/SimpleBackup.exe, README.md, CHANGELOG.md out/
+          Copy-Item dist/SimpleBackup-$env:VERSION.exe, README.md, CHANGELOG.md out/
           Compress-Archive -Path out/* -DestinationPath "SimpleBackup-$env:VERSION.zip" -Force
 
       - name: Скачать (вкладка Actions, Artifacts)

@@ -209,3 +209,60 @@ def test_ui_module_imports():
     pytest.importorskip("customtkinter")
     import ui
     assert "light" in ui.THEMES
+
+
+def test_schedule_follows_new_exe(monkeypatch):
+    cfg = json.loads(json.dumps(sb.DEFAULT_CONFIG))
+    assert not sb.schedule_needs_update(cfg)               # расписание выключено
+    cfg["copy_schedule"] = True
+    monkeypatch.setattr(sb, "self_command", lambda flag: ("C:\\Apps\\SimpleBackup-1.0.3.exe", flag))
+    cfg["task_exe"] = "C:\\Apps\\SimpleBackup-1.0.2.exe"
+    assert sb.schedule_needs_update(cfg)                   # запущен новый exe
+    cfg["task_exe"] = "C:\\Apps\\SimpleBackup-1.0.3.exe"
+    assert not sb.schedule_needs_update(cfg)
+
+
+def test_install_code_and_passwords():
+    import security
+    assert not security.check_install_code("AAAA-BBBB-CCCC-DDDD")
+    stored = security.make_secret("мой пароль")
+    assert security.check_secret("мой пароль", stored) and not security.check_secret("другой", stored)
+    assert "мой пароль" not in json.dumps(stored, ensure_ascii=False)
+    code = security.new_recovery_code()
+    rec = security.make_secret(code)
+    assert security.check_recovery(code.lower().replace("-", " "), rec)   # регистр и дефисы не важны
+
+
+def test_settings_protection(env):
+    import security
+    cfg = json.loads(json.dumps(sb.DEFAULT_CONFIG))
+    assert sb.load_config()["_status"] == "new"              # не установлена
+    cfg["machine"] = security.machine_id()
+    cfg["password"] = security.make_secret("1234")
+    sb.save_config(cfg)
+    assert sb.load_config()["_status"] == "ok"
+    with open(sb.config_file(), encoding="utf-8") as f:      # правка вручную
+        raw = json.load(f)
+    raw["dest"] = "C:\\\\Other"
+    sb.save_json(sb.config_file(), raw)
+    assert sb.load_config()["_status"] == "tampered"
+    raw["machine"] = "другой компьютер"                      # настройки с чужого компьютера
+    sb.save_json(sb.config_file(), raw)
+    assert sb.load_config()["_status"] == "new"
+
+
+def test_scheduled_run_refuses_tampered_settings(env, monkeypatch):
+    tmp, cfg = env
+    sb.save_json(sb.config_file(), dict(cfg, machine="x"))   # не подписано на этом компьютере
+    monkeypatch.setattr(sys, "argv", ["simple_backup.py", "--copy"])
+    with pytest.raises(SystemExit) as e:
+        sb.main()
+    assert e.value.code == 2
+    assert not (tmp / "BACKUPS" / ("full_" + TODAY)).exists()
+
+
+def test_tray_icon_colors():
+    pytest.importorskip("PIL")
+    import art
+    for st in ("ok", "busy", "error"):
+        assert art.tray_icon(st, 32).size == (32, 32)

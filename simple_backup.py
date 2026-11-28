@@ -19,10 +19,11 @@
   Копирование и архивация никогда не идут одновременно: второй процесс ждёт, пока закончится первый.
 
 Запуск:
-  SimpleBackup.exe              — окно
-  SimpleBackup.exe --copy       — копирование без окна (Планировщик заданий)
-  SimpleBackup.exe --archive    — архивация без окна (Планировщик заданий)
-  SimpleBackup.exe --version    — показать версию
+  SimpleBackup-X.Y.Z.exe              — окно (спросит пароль)
+  SimpleBackup-X.Y.Z.exe --tray       — сразу в трей, без окна и без пароля (автозапуск с Windows)
+  SimpleBackup-X.Y.Z.exe --copy       — копирование без окна (Планировщик заданий)
+  SimpleBackup-X.Y.Z.exe --archive    — архивация без окна (Планировщик заданий)
+  SimpleBackup-X.Y.Z.exe --version    — показать версию
 """
 import base64
 import datetime as dt
@@ -34,7 +35,7 @@ import sys
 import threading
 import time
 
-__version__ = "1.0.2"  # при каждой новой сборке: 1.0.3, 1.0.4, ...
+__version__ = "1.0.4"  # при каждой новой сборке: 1.0.5, 1.0.6, ...
 
 APP_NAME = "SimpleBackup"
 TASK_COPY = "SimpleBackup-Copy"
@@ -85,6 +86,15 @@ DEFAULT_CONFIG = {
     # 5. Куда отправить архив
     "archive_dest": "",
     "sevenzip": "",              # пусто = найти автоматически
+    # 6. Программа
+    "password_enabled": True,
+    "tray_enabled": True,
+    "background": True,
+    "autostart": True,
+    # Защита (заполняется при установке; см. security.py)
+    "machine": "",               # компьютер, на котором программа установлена
+    "password": None,            # {"salt", "hash"}
+    "recovery": None,            # {"salt", "hash"} кода восстановления
 }
 
 
@@ -109,11 +119,29 @@ def save_json(path, data):
 
 
 def load_config():
+    """Настройки + cfg["_status"]: 'new' / 'tampered' / 'ok' (см. security.status)."""
+    import security
+    try:
+        with open(config_file(), encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        raw = {}
+    status = security.status(raw) if raw else "new"
     cfg = load_json(config_file(), DEFAULT_CONFIG)
+    cfg["_status"] = status
     if "schedule_enabled" in cfg:  # настройки версии 1.0.0
         cfg["copy_schedule"] = cfg.pop("schedule_enabled")
         cfg["copy_time"] = cfg.pop("schedule_time", cfg["copy_time"])
     return cfg
+
+
+def save_config(cfg):
+    """Сохраняет настройки с подписью: правку файла вручную программа заметит."""
+    import security
+    data = {k: v for k, v in cfg.items() if not k.startswith("_")}
+    data["_sig"] = security.sign(data)
+    save_json(config_file(), data)
+    cfg["_status"] = security.status(data)
 
 
 STATE_DEFAULT = {"copies": {}, "last_copy": "", "last_archive": ""}
@@ -308,10 +336,10 @@ class Stopped(Exception):
 
 
 # ---------------------------------------------------------------- блокировка: копия и архив по очереди
-def try_lock():
+def try_lock(name="running.lock"):
     os.makedirs(app_dir(), exist_ok=True)
     try:
-        f = open(os.path.join(app_dir(), "running.lock"), "w")
+        f = open(os.path.join(app_dir(), name), "w")
     except OSError:
         return None
     try:
@@ -325,6 +353,15 @@ def try_lock():
     except OSError:
         f.close()
         return None
+
+
+def is_busy():
+    """Идёт ли сейчас копирование или архивация (в любом процессе)."""
+    lock = try_lock()
+    if lock:
+        release_lock(lock)
+        return False
+    return True
 
 
 def wait_lock(log, stop):
@@ -647,7 +684,58 @@ def apply_schedule(cfg):
         script += ps_register(TASK_ARCHIVE, "--archive", cfg["archive_days"], cfg["archive_time"])
     else:
         script += ps_unregister(TASK_ARCHIVE)
-    return powershell(script)
+    ok, out = powershell(script)
+    if ok:
+        cfg["task_exe"] = self_command("")[0]  # задачи теперь запускают именно этот exe
+    return ok, out
+
+
+def schedule_needs_update(cfg):
+    """Расписание включено, но задачи настроены на другой exe (например, на прошлую версию)."""
+    active = cfg["copy_schedule"] or (cfg["archive_enabled"] and cfg["archive_schedule"])
+    return bool(active) and os.path.normcase(cfg.get("task_exe", "")) != os.path.normcase(self_command("")[0])
+
+
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def autostart_command():
+    exe, args = self_command("--tray")
+    return '"%s" %s' % (exe, args)
+
+
+def get_autostart():
+    if os.name != "nt":
+        return ""
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            return winreg.QueryValueEx(k, APP_NAME)[0]
+    except OSError:
+        return ""
+
+
+def set_autostart(on):
+    """Запуск вместе с Windows: сразу в трей, без пароля."""
+    if os.name != "nt":
+        return True
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if on:
+                winreg.SetValueEx(k, APP_NAME, 0, winreg.REG_SZ, autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(k, APP_NAME)
+                except FileNotFoundError:
+                    pass
+        return True
+    except OSError:
+        return False
+
+
+def autostart_needs_update(cfg):
+    return os.name == "nt" and bool(cfg.get("autostart")) and get_autostart() != autostart_command()
 
 
 def schedule_text(on, days, hhmm):
@@ -658,26 +746,32 @@ def schedule_text(on, days, hhmm):
 
 
 # ---------------------------------------------------------------- окно
-def gui():
+def gui(tray_only=False):
     import ui  # окно в отдельном файле ui.py (customtkinter)
-    ui.run_gui(sys.modules[__name__])
+    ui.run_gui(sys.modules[__name__], tray_only=tray_only)
 
 
 def main():
     if "--version" in sys.argv:
         print(__version__)
         return
-    if "--copy" in sys.argv:
-        sys.exit(0 if run_copy(load_config()) else 1)
-    if "--archive" in sys.argv:
-        sys.exit(0 if run_archive(load_config(), manual=False) else 1)
-    if "--run" in sys.argv:  # задача от версии 1.0.0: копирование, потом архив, если включён
+    if any(a in sys.argv for a in ("--copy", "--archive", "--run")):
         cfg = load_config()
+        if cfg["_status"] != "ok":
+            log = make_log(cfg, "copy" if "--copy" in sys.argv else "archive", None)
+            log.write("НЕ ЗАПУЩЕНО: настройки %s. Откройте программу, введите пароль и нажмите «Сохранить»." % (
+                "изменены вне программы" if cfg["_status"] == "tampered" else "не подтверждены на этом компьютере"))
+            sys.exit(2)
+    if "--copy" in sys.argv:
+        sys.exit(0 if run_copy(cfg) else 1)
+    if "--archive" in sys.argv:
+        sys.exit(0 if run_archive(cfg, manual=False) else 1)
+    if "--run" in sys.argv:  # задача от версии 1.0.0: копирование, потом архив, если включён
         ok = run_copy(cfg)
         if cfg["archive_enabled"]:
             ok = run_archive(cfg, manual=False) and ok
         sys.exit(0 if ok else 1)
-    gui()
+    gui(tray_only="--tray" in sys.argv)
 
 
 if __name__ == "__main__":

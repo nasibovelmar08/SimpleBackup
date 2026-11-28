@@ -38,6 +38,21 @@ def app_icon(size=256):
     return im.resize((size, size), Image.LANCZOS)
 
 
+STATUS_COLORS = {"ok": (34, 197, 94), "busy": (250, 204, 21), "error": (239, 68, 68)}
+
+
+def tray_icon(status="ok", size=64):
+    """Иконка для трея с цветной точкой: ok — зелёная, busy — жёлтая, error — красная."""
+    im = app_icon(size * 4)
+    d = ImageDraw.Draw(im)
+    n = size * 4
+    r = n * 0.2
+    cx, cy = n - r - n * 0.02, n - r - n * 0.02
+    d.ellipse([cx - r - n * 0.04, cy - r - n * 0.04, cx + r + n * 0.04, cy + r + n * 0.04], fill=(255, 255, 255, 255))
+    d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=STATUS_COLORS.get(status, STATUS_COLORS["ok"]) + (255,))
+    return im.resize((size, size), Image.LANCZOS)
+
+
 def save_ico(path):
     app_icon(256).save(path, sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
 
@@ -94,6 +109,11 @@ def glyph(name, size=20, color=(255, 255, 255)):
     elif name == "refresh":
         d.arc(R(3, 3, 17, 17), 40, 320, fill=c, width=w)
         d.polygon([(14 * u, 1.5 * u), (18.5 * u, 5.5 * u), (13 * u, 7.5 * u)], fill=c)
+    elif name == "lock":
+        d.rounded_rectangle(R(4, 9, 16, 18), radius=1.5 * u, fill=c)
+        d.arc(R(6.5, 3, 13.5, 13), 180, 360, fill=c, width=w)
+        d.line([(6.5 * u, 8 * u), (6.5 * u, 10 * u)], fill=c, width=w)
+        d.line([(13.5 * u, 8 * u), (13.5 * u, 10 * u)], fill=c, width=w)
     elif name == "check":
         d.line([(3.5 * u, 10.5 * u), (8 * u, 15 * u), (16.5 * u, 5 * u)], fill=c, width=w + 1, joint="curve")
     return im.resize((size, size), Image.LANCZOS)

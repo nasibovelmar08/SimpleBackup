@@ -6,3 +6,4 @@ dist/
 SimpleBackup.exe
 .pytest_cache/
 icon.ico
+SimpleBackup-*.exe
