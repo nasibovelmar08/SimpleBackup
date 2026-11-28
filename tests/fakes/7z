@@ -1,0 +1,8 @@
+#!/usr/bin/env python3
+# Fake 7z for running tests on Linux only.
+import sys, shutil, os
+a=sys.argv[1:]
+if a[0]=="a":
+    out=a[3]; src=a[4][:-2]
+    shutil.make_archive(out,"zip",src); os.replace(out+".zip",out); sys.exit(0)
+if a[0]=="t": sys.exit(0 if os.path.getsize(a[2])>0 else 2)

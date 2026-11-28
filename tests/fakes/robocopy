@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+# Fake robocopy for running tests on Linux only. On Windows the real robocopy is used.
+# fake robocopy: copy tree src->dst honoring /XF patterns and /XD dirs, returns 1
+import sys, shutil, os, fnmatch
+a=sys.argv[1:]; src,dst=a[0],a[1]
+xf=[];xd=[];mode=None
+for x in a[2:]:
+    if x=="/XF": mode="f"; continue
+    if x=="/XD": mode="d"; continue
+    if x[:1]=="/" and x[1:2].isupper(): mode=None; continue
+    (xf if mode=="f" else xd).append(x)
+if os.path.exists(dst): shutil.rmtree(dst)
+def ign(d,names):
+    return [n for n in names if os.path.join(d,n) in xd or any(fnmatch.fnmatch(n,p) for p in xf)]
+shutil.copytree(src,dst,ignore=ign); sys.exit(1)
