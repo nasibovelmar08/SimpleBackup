@@ -194,3 +194,18 @@ def test_source_names():
 def test_version_format():
     parts = sb.__version__.split(".")
     assert len(parts) == 3 and all(p.isdigit() for p in parts)
+
+
+def test_icon_and_glyphs():
+    pytest.importorskip("PIL")
+    import art
+    assert art.app_icon(64).size == (64, 64)
+    for name in ["folder", "block", "drive", "box", "send", "play", "stop", "save", "log", "plus", "minus",
+                 "clock", "refresh", "check"]:
+        assert art.glyph(name, 20).size == (20, 20)
+
+
+def test_ui_module_imports():
+    pytest.importorskip("customtkinter")
+    import ui
+    assert "light" in ui.THEMES
