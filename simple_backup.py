@@ -36,7 +36,7 @@ import sys
 import threading
 import time
 
-__version__ = "1.0.8"  # при каждой новой сборке: 1.0.6, 1.0.7, ...
+__version__ = "1.0.9"  # при каждой новой сборке: 1.0.6, 1.0.7, ...
 
 APP_NAME = "SimpleBackup"
 TASK_COPY = "SimpleBackup-Copy"
@@ -114,6 +114,7 @@ DEFAULT_CONFIG = {
     "archive_time": "05:00",
     # 5. Куда отправить архив
     "archive_dest": "",
+    "archive_layout": "year",    # year: <год>\<копия>; month: <год>\<ММ. Месяц>\<копия>; flat: <копия>
     "sevenzip": "",              # пусто = найти автоматически
     # 6. Программа
     "app_title": APP_TITLE,      # название программы в окне, шапке, уведомлениях
@@ -780,11 +781,34 @@ def run_copy(cfg, sink=None, stop=None):
 
 
 # ---------------------------------------------------------------- архивация
+MONTHS = ["Yanvar", "Fevral", "Mart", "Aprel", "May", "Iyun", "Iyul", "Avqust", "Sentyabr", "Oktyabr", "Noyabr",
+          "Dekabr"]
+ARCHIVE_LAYOUTS = [("year", "По годам"), ("month", "По годам и месяцам"), ("flat", "Без папок")]
+
+
+def archive_target(cfg, date, copy_name_):
+    """Папка архива копии: по дате копии, а не по дню архивации."""
+    base = cfg["archive_dest"]
+    layout = cfg.get("archive_layout", "year")
+    if layout == "flat":
+        return os.path.join(base, copy_name_)
+    year = os.path.join(base, date[:4])
+    if layout != "month":
+        return os.path.join(year, copy_name_)
+    mm = date[5:7]
+    month = "%s. %s" % (mm, MONTHS[int(mm) - 1])
+    for name in list_subfolders(year) if os.path.isdir(year) else []:  # своя папка месяца уже есть — в неё
+        if re.match(r"^0?%d\D" % int(mm), name) or name == mm:
+            month = name
+            break
+    return os.path.join(year, month, copy_name_)
+
+
 def archive_copy(cfg, log, stop, date):
     seven = find_7z(cfg)
     state = load_state()
     src_dir = copy_dir(cfg, date, state)
-    target = os.path.join(cfg["archive_dest"], date[:4], os.path.basename(src_dir))
+    target = archive_target(cfg, date, os.path.basename(src_dir))
     log.write("Архивирую копию %s в %s" % (fmt_date(date), target))
     try:
         os.makedirs(target, exist_ok=True)

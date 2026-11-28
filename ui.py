@@ -455,9 +455,33 @@ def run_gui(sb, theme="light", tray_only=False):
     button(c5, "Обзор", lambda: browse(arch_dest, "Куда отправлять архив"), "folder").grid(row=0, column=2)
     seven_lbl = muted(c5, "")
     seven_lbl.grid(row=0, column=3, padx=(14, 0))
-    muted(c5, "Архив сначала собирается во временный файл и проверяется. Под настоящим именем появляется только "
+    lay_names = dict(sb.ARCHIVE_LAYOUTS)
+    lay_var = ctk.StringVar(value=lay_names.get(cfg.get("archive_layout", "year"), "По годам"))
+    muted(c5, "Раскладывать").grid(row=1, column=0, sticky="w", pady=(10, 0))
+    ctk.CTkOptionMenu(c5, values=[n for _, n in sb.ARCHIVE_LAYOUTS], variable=lay_var, width=220, **opt
+                      ).grid(row=1, column=1, sticky="w", padx=10, pady=(10, 0))
+    arch_preview = muted(c5, "")
+    arch_preview.grid(row=2, column=1, columnspan=3, sticky="w", padx=10, pady=(4, 0))
+
+    def layout_key():
+        return {n: k for k, n in sb.ARCHIVE_LAYOUTS}.get(lay_var.get(), "year")
+
+    def upd_arch_preview(*_):
+        d = sb.norm(arch_dest.get())
+        if not d:
+            arch_preview.configure(text="укажите, куда отправлять архив")
+            return
+        today = dt.date.today().isoformat()
+        name = sb.copy_name({"name_prefix": prefix_var.get().strip()}, today)
+        p = sb.archive_target(dict(cfg, archive_dest=d, archive_layout=layout_key()), today, name)
+        arch_preview.configure(text="архив будет в: " + os.path.join(p, "<папка>.7z"))
+    for v in (arch_dest, lay_var, prefix_var):
+        v.trace_add("write", upd_arch_preview)
+    upd_arch_preview()
+    muted(c5, "Год и месяц берутся по дате копии. Если папка месяца уже есть (например, «11. Noyabr»), архив ляжет в неё. "
+              "Архив сначала собирается во временный файл и проверяется. Под настоящим именем появляется только "
               "проверенный, а когда всё готово, рядом создаётся _ГОТОВО.txt.", wraplength=760
-          ).grid(row=1, column=0, columnspan=4, sticky="w", pady=(8, 0))
+          ).grid(row=3, column=0, columnspan=4, sticky="w", pady=(8, 0))
 
     def refresh_7z():
         ok = bool(sb.find_7z(cfg))
@@ -822,6 +846,7 @@ def run_gui(sb, theme="light", tray_only=False):
         cfg["archive_days"] = arch_days()
         cfg["archive_time"] = parse_time(arch_time, "архивации")
         cfg["archive_dest"] = sb.norm(arch_dest.get())
+        cfg["archive_layout"] = layout_key()
         cfg["password_enabled"] = pw_on.get()
         cfg["background"] = bg_on.get()
         cfg["autostart"] = auto_on.get()

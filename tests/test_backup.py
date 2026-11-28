@@ -483,3 +483,31 @@ def test_cleanup_logs(tmp_path):
     keep = str(logs / ("copy_%s_02-00.log" % new))
     assert sb.cleanup_logs(cfg, everything=True, keep=(keep,)) == 2  # archive_ и ошибки.log
     assert sorted(p.name for p in logs.iterdir()) == sorted(["copy_%s_02-00.log" % new, "my_notes.txt"])
+
+
+def test_archive_layouts(env):
+    tmp, cfg = env
+    arch = tmp / "ARCH"
+    c = dict(cfg, archive_layout="year")
+    assert sb.archive_target(c, "2026-11-28", "full_2026-11-28") == str(arch / "2026" / "full_2026-11-28")
+    c["archive_layout"] = "flat"
+    assert sb.archive_target(c, "2026-11-28", "full_2026-11-28") == str(arch / "full_2026-11-28")
+    c["archive_layout"] = "month"
+    assert sb.archive_target(c, "2026-01-05", "x") == str(arch / "2026" / "01. Yanvar" / "x")
+    (arch / "2026" / "11. Noyabr_old").mkdir(parents=True)  # своя папка месяца, другое название
+    (arch / "2026" / "1. Yanvar").mkdir()
+    (arch / "2026" / "10. Oktyabr").mkdir()
+    assert sb.archive_target(c, "2026-11-28", "x") == str(arch / "2026" / "11. Noyabr_old" / "x")
+    assert sb.archive_target(c, "2026-01-05", "x") == str(arch / "2026" / "1. Yanvar" / "x")
+    assert sb.archive_target(c, "2026-10-05", "x") == str(arch / "2026" / "10. Oktyabr" / "x")
+
+
+def test_archive_by_month(env):
+    tmp, cfg = env
+    d = days_ago(1)
+    fake_copy(tmp, d)
+    cfg["archive_layout"] = "month"
+    assert sb.run_archive(cfg, lambda s: None)
+    month = "%s. %s" % (d[5:7], sb.MONTHS[int(d[5:7]) - 1])
+    out = tmp / "ARCH" / d[:4] / month / ("full_" + d)
+    assert (out / "My Drive" / "HR.7z").exists() and (out / sb.DONE_FILE).exists()
