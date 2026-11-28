@@ -356,4 +356,55 @@ def test_app_title_defaults():
     assert sb.DEFAULT_CONFIG["app_title"] == sb.APP_TITLE
     assert sb.DEFAULT_CONFIG["tray_tip"] == ""
     assert sb.DEFAULT_CONFIG["skip_video"] is True
-    assert not any(sb.DEFAULT_CONFIG["skip_" + k] for k, _, _ in sb.EXCLUDE_GROUPS[1:])
+    on = {k for k, _, _ in sb.EXCLUDE_GROUPS if sb.DEFAULT_CONFIG["skip_" + k]}
+    assert on == {"video", "gdrive"}
+
+
+def test_google_drive_shortcuts_skipped_by_default(env):
+    tmp, cfg = env
+    src = tmp / "Disk" / "My Drive" / "HR"
+    (src / "plan.gsheet").write_text("{}")
+    (src / "memo.gdoc").write_text("{}")
+    assert sb.run_copy(cfg, lambda s: None)
+    b = tmp / "BACKUPS" / ("full_" + TODAY) / "HR"
+    assert (b / "doc.txt").exists()
+    assert not (b / "plan.gsheet").exists() and not (b / "memo.gdoc").exists()
+
+
+ROBO_ERR = (
+    "\r\n  Started : 28 Nov\r\n"
+    "2026/11/28 23:14:30 ERROR 1 (0x00000001) Copying File G:\\My Drive\\HR\\a.gsheet\r\nIncorrect function.\r\n"
+    "Waiting 5 seconds... Retrying...\r\n"
+    "2026/11/28 23:14:35 ERROR 1 (0x00000001) Copying File G:\\My Drive\\HR\\a.gsheet\r\nIncorrect function.\r\n"
+    "2026/11/28 23:15:00 ОШИБКА 32 (0x00000020) Копирование файла G:\\My Drive\\HR\\Отчёт.xlsx\r\n"
+    "Процесс не может получить доступ к файлу.\r\n")
+
+
+def test_robocopy_errors_parsed(tmp_path):
+    old = "2026/11/27 10:00:00 ERROR 5 (0x00000005) Copying File G:\\old.txt\r\nAccess is denied.\r\n"
+    for enc in ("utf-16-le", "cp866"):
+        f = tmp_path / ("r_" + enc + ".log")
+        head = (b"\xff\xfe" if enc == "utf-16-le" else b"") + old.encode(enc)
+        f.write_bytes(head + ROBO_ERR.encode(enc))
+        errs = sb.robocopy_errors(str(f), len(head))        # только новая часть журнала
+        assert errs == [("G:\\My Drive\\HR\\a.gsheet", "Incorrect function. (код 1)"),
+                        ("G:\\My Drive\\HR\\Отчёт.xlsx", "Процесс не может получить доступ к файлу. (код 32)")], enc
+        assert len(sb.robocopy_errors(str(f))) == 3
+
+
+def test_failed_files_listed_in_error_log(env, monkeypatch):
+    tmp, cfg = env
+    real = sb.run_cmd
+
+    def fake(args, stop):
+        if args[0] == "robocopy" and args[1].endswith("HR"):
+            log = [a for a in args if a.startswith("/UNILOG+:")][0][9:]
+            with open(log, "ab") as f:
+                f.write(ROBO_ERR.encode("utf-16-le"))
+            return 9
+        return real(args, stop)
+    monkeypatch.setattr(sb, "run_cmd", fake)
+    assert not sb.run_copy(cfg, lambda s: None)
+    errs = (tmp / "BACKUPS" / "logs" / sb.ERRORS_FILE).read_text(encoding="utf-8-sig")
+    assert "a.gsheet" in errs and "Incorrect function" in errs and "Отчёт.xlsx" in errs
+    assert errs.count("a.gsheet") == 1

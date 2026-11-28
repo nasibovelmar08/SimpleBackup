@@ -29,13 +29,14 @@ import base64
 import datetime as dt
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import threading
 import time
 
-__version__ = "1.0.6"  # при каждой новой сборке: 1.0.6, 1.0.7, ...
+__version__ = "1.0.7"  # при каждой новой сборке: 1.0.6, 1.0.7, ...
 
 APP_NAME = "SimpleBackup"
 TASK_COPY = "SimpleBackup-Copy"
@@ -74,7 +75,11 @@ EXCLUDE_GROUPS = [
     ("archives", "Архивы", "zip rar 7z tar gz"),
     ("installers", "Установщики", "exe msi"),
     ("raw", "Фото RAW", "cr2 nef arw dng"),
+    # ярлыки Google Документов/Таблиц: это ссылки на облако, robocopy их не читает (ERROR 1)
+    ("gdrive", "Ярлыки Google Диска", "gdoc gsheet gslides gform gsite gdraw gmap gtable gjam gscript"),
 ]
+GROUPS_ON_BY_DEFAULT = ("video", "gdrive")
+ERRORS_SHOWN = 20  # сколько не скопированных файлов перечислять в журнале
 APP_TITLE = "Простой Бэкап"
 ERRORS_FILE = "ошибки.log"
 ERROR_MARKERS = ("ОШИБК", "НЕ ЗАПУЩЕНО", "ПРОПУСК", "ВНИМАНИЕ", "неполная")
@@ -85,7 +90,7 @@ DEFAULT_CONFIG = {
     "exclude_dirs": [],          # полные пути папок, которые не копировать
     "skip_video": True,
     "video_ext": EXCLUDE_GROUPS[0][2],
-    **{"skip_" + k: False for k, _, _ in EXCLUDE_GROUPS[1:]},
+    **{"skip_" + k: k in GROUPS_ON_BY_DEFAULT for k, _, _ in EXCLUDE_GROUPS[1:]},
     **{k + "_ext": ext for k, _, ext in EXCLUDE_GROUPS[1:]},
     "own_ext": "",               # свои расширения, работают отдельно от групп
     # 3. Куда копировать и когда
@@ -491,6 +496,52 @@ def exclude_patterns(cfg):
     return ext_patterns(" ".join(text + [cfg.get("own_ext", "")]))
 
 
+def _oem_codec():
+    if os.name == "nt":
+        try:
+            import ctypes
+            return "cp%d" % ctypes.windll.kernel32.GetOEMCP()
+        except Exception:
+            pass
+    return "cp866"
+
+
+def robocopy_errors(path, offset=0):
+    """Не скопированные файлы из журнала robocopy (начиная с offset): [(путь, причина)], без повторов."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(offset)
+            data = f.read()
+    except OSError:
+        return []
+    if data.count(b"\x00") > len(data) // 4:      # /UNILOG: UTF-16
+        if data[:2] == b"\xff\xfe":
+            data = data[2:]
+        text = data.decode("utf-16-le", "replace")
+    else:
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            text = data.decode(_oem_codec(), "replace")
+    lines = [l.strip() for l in text.splitlines()]
+    out, seen = [], set()
+    for i, line in enumerate(lines):
+        m = re.search(r"(?:ERROR|ОШИБКА)\s+(\d+)\s+\(0x[0-9A-Fa-f]+\)\s+(.*)", line)
+        if not m:
+            continue
+        what = m.group(2)
+        for word in ("Copying File ", "Copying Directory ", "Копирование файла ", "Копирование папки "):
+            if word in what:
+                what = what.split(word, 1)[1]
+                break
+        reason = next((l for l in lines[i + 1:i + 3] if l), "")
+        reason = "%s (код %s)" % (reason, m.group(1)) if reason else "код %s" % m.group(1)
+        if what.lower() not in seen:
+            seen.add(what.lower())
+            out.append((what, reason))
+    return out
+
+
 def copy_folders(cfg, log, stop, dest):
     log.write("Копирование в %s" % dest)
     exts = exclude_patterns(cfg)
@@ -533,12 +584,21 @@ def copy_folders(cfg, log, stop, dest):
             args += ["/XD"] + xd
         if log.robocopy_log:
             args.append("/UNILOG+:" + log.robocopy_log)
+        try:
+            offset = os.path.getsize(log.robocopy_log) if log.robocopy_log else 0
+        except OSError:
+            offset = 0
         rc = run_cmd(args, stop)
         if rc < 0:
             raise Stopped
         if rc >= 8:
             log.write("  ОШИБКА robocopy, код %d. Подробности: %s" % (rc, log.robocopy_log))
             errors += 1
+            failed = robocopy_errors(log.robocopy_log, offset) if log.robocopy_log else []
+            for path, reason in failed[:ERRORS_SHOWN]:
+                log.write("    ОШИБКА файла: %s — %s" % (path, reason))
+            if len(failed) > ERRORS_SHOWN:
+                log.write("    ОШИБКА: и ещё %d файлов, полный список в журнале robocopy" % (len(failed) - ERRORS_SHOWN))
         else:
             log.write("  OK")
     if errors:
