@@ -36,11 +36,15 @@ import sys
 import threading
 import time
 
-__version__ = "1.0.9"  # при каждой новой сборке: 1.0.6, 1.0.7, ...
+__version__ = "1.1.0"  # при каждой новой сборке: 1.0.6, 1.0.7, ...
 
 APP_NAME = "SimpleBackup"
 TASK_COPY = "SimpleBackup-Copy"
 TASK_ARCHIVE = "SimpleBackup-Archive"
+TASK_RESUME = "SimpleBackup-Resume"  # при входе в Windows: докопировать прерванное или пропущенное
+RESUME_DELAY = 120                   # секунд после входа: пусть подключатся Google Диск и сетевые диски
+RESUME_SOURCE_WAIT = 15 * 60         # сколько ждать, пока источник станет доступен
+RESUME_POLL = 60
 OLD_TASK = "SimpleBackup"  # задача версии 1.0.0, удаляется при сохранении
 PREFIX = "full_"  # название копии по умолчанию (к нему добавляется дата)
 BAD_NAME_CHARS = '\\/:*?"<>|'
@@ -100,6 +104,7 @@ DEFAULT_CONFIG = {
     "log_dir": "",               # пусто = <Бэкап в>\logs
     "log_keep_days": 30,         # журналы старше N дней удаляются после каждого запуска
     "keep_days": 7,
+    "resume_on_logon": True,     # после входа в Windows докопировать прерванную или пропущенную копию
     "copy_schedule": False,
     "copy_days": [0, 1, 2, 3, 4, 5, 6],   # 0 = понедельник
     "copy_time": "02:00",
@@ -721,8 +726,9 @@ def cleanup(cfg, log, today):
     return errors == 0
 
 
-def run_copy(cfg, sink=None, stop=None):
-    """Копирование + удаление старых копий. True, если всё без ошибок."""
+def run_copy(cfg, sink=None, stop=None, date=None):
+    """Копирование + удаление старых копий. True, если всё без ошибок.
+    date: докопировать копию за этот день (в ту же папку) вместо сегодняшней."""
     stop = stop or threading.Event()
     log = make_log(cfg, "copy", sink)
     log.write("Простой Бэкап %s — КОПИРОВАНИЕ" % __version__)
@@ -738,9 +744,10 @@ def run_copy(cfg, sink=None, stop=None):
             log.write("ОШИБКА: не дождался окончания другого процесса.")
             return False
         now = dt.datetime.now()
-        today = now.strftime("%Y-%m-%d")
+        today = date or now.strftime("%Y-%m-%d")
         layout = "source" if cfg.get("source_subfolder") else "flat"
-        name = copy_name(cfg, today)
+        prev_dir = load_state()["copies"].get(today, {}).get("dir")
+        name = prev_dir if date and prev_dir else copy_name(cfg, today)
         backup_dir = os.path.join(cfg["dest"], name)
         prev = load_state()["copies"].get(today, {})
         if os.path.isdir(backup_dir) and prev.get("dir") == name and prev.get("layout", "source") != layout:
@@ -909,6 +916,7 @@ def run_archive(cfg, sink=None, stop=None, manual=True):
             ok = True
         else:
             log.write("Выбрана копия %s: %s." % (fmt_date(date), why))
+            update_state(lambda st: st.__setitem__("archive_running", date))
             if not is_good(state, date):
                 n = state["copies"].get(date, {}).get("failed_count")
                 log.write("ВНИМАНИЕ: архивируется неполная копия %s%s." % (
@@ -927,9 +935,112 @@ def run_archive(cfg, sink=None, stop=None, manual=True):
         update_state(lambda st: st.__setitem__(
             "last_archive", "%s — %s" % (dt.datetime.now().strftime("%d.%m.%Y %H:%M"), "OK" if ok else "ОШИБКА")))
         if lock:
+            update_state(lambda st: st.pop("archive_running", None))
+        if lock:
             tidy_logs(cfg, log)
         release_lock(lock)
     log.write("ГОТОВО: архивация успешна." if ok else "ГОТОВО С ОШИБКАМИ. Журнал: %s" % log.path)
+    return ok
+
+
+# ---------------------------------------------------------------- после входа в Windows
+def last_scheduled(days, hhmm, now):
+    """Последний момент по расписанию (дни недели + время), не позже now. None, если дней нет."""
+    if not days:
+        return None
+    h, m = (int(x) for x in hhmm.split(":"))
+    for back in range(0, 8):
+        d = now.date() - dt.timedelta(days=back)
+        moment = dt.datetime(d.year, d.month, d.day, h, m)
+        if d.weekday() in days and moment <= now:
+            return moment
+    return None
+
+
+def stamp_time(text):
+    """«28.11.2026 02:00 — OK» -> datetime или None."""
+    try:
+        return dt.datetime.strptime((text or "")[:16], "%d.%m.%Y %H:%M")
+    except ValueError:
+        return None
+
+
+def resume_plan(cfg, state, now):
+    """Что сделать после входа в Windows: (дата прерванной копии или None, нужна ли копия, нужна ли архивация,
+    пояснения). Вызывается, когда другого копирования/архивации нет."""
+    notes = []
+    copies = state["copies"]
+    running = [d for d, i in copies.items() if i.get("status") == "ВЫПОЛНЯЕТСЯ"]
+    resume_date = None
+    if running:
+        latest = max(copies)
+        if latest in running:
+            resume_date = latest
+            notes.append("копия за %s была прервана" % fmt_date(latest))
+    need_copy = bool(resume_date)
+    if not need_copy and cfg["copy_schedule"]:
+        moment = last_scheduled(cfg["copy_days"], cfg["copy_time"], now)
+        last = stamp_time(state.get("last_copy"))
+        if moment and (last is None or last < moment):
+            need_copy = True
+            notes.append("копия по расписанию %s не была сделана" % moment.strftime("%d.%m %H:%M"))
+    need_archive = False
+    if cfg["archive_enabled"]:
+        if state.get("archive_running"):
+            need_archive = True
+            notes.append("архивация копии за %s была прервана" % fmt_date(state["archive_running"]))
+        elif cfg["archive_schedule"]:
+            moment = last_scheduled(cfg["archive_days"], cfg["archive_time"], now)
+            last = stamp_time(state.get("last_archive"))
+            if moment and (last is None or last < moment):
+                need_archive = True
+                notes.append("архивация по расписанию %s не была сделана" % moment.strftime("%d.%m %H:%M"))
+    return resume_date, need_copy, need_archive, notes
+
+
+def wait_sources(cfg, log, stop):
+    waited = 0
+    while True:
+        missing = [s["path"] for s in cfg["sources"] if s["folders"] and not os.path.isdir(s["path"])]
+        if not missing or waited >= RESUME_SOURCE_WAIT:
+            return not missing
+        if waited == 0:
+            log.write("Источник пока недоступен (%s), жду до %d мин..." % (", ".join(missing), RESUME_SOURCE_WAIT // 60))
+        if stop.wait(RESUME_POLL):
+            raise Stopped
+        waited += RESUME_POLL
+
+
+def run_resume(cfg, sink=None, stop=None, now=None, delay=None):
+    """После входа в Windows: докопировать прерванную копию, сделать пропущенную по расписанию,
+    так же с архивацией. True, если делать ничего не пришлось или всё прошло успешно."""
+    stop = stop or threading.Event()
+    if not cfg.get("resume_on_logon", True):
+        return True
+    if stop.wait(RESUME_DELAY if delay is None else delay):
+        return False
+    # если сейчас что-то идёт (например, Windows сам запустил пропущенную задачу) — дождаться и проверить снова
+    while is_busy():
+        if stop.wait(LOCK_POLL):
+            return False
+    state = load_state()
+    resume_date, need_copy, need_archive, notes = resume_plan(cfg, state, now or dt.datetime.now())
+    if not (need_copy or need_archive):
+        return True
+    log = make_log(cfg, "copy" if need_copy else "archive", sink)
+    log.write("Простой Бэкап %s — ПОСЛЕ ВХОДА В WINDOWS: %s." % (__version__, "; ".join(notes)))
+    text = ("Докопирую прерванную копию за %s" % fmt_date(resume_date) if resume_date else
+            "Делаю пропущенную копию" if need_copy else "Делаю пропущенную архивацию")
+    update_state(lambda st: st.__setitem__("notice", "%s|%s" % (dt.datetime.now().isoformat(), text)))
+    ok = True
+    try:
+        if need_copy:
+            wait_sources(cfg, log, stop)
+            ok = run_copy(cfg, sink, stop, date=resume_date)
+        if need_archive:
+            ok = run_archive(cfg, sink, stop, manual=False) and ok
+    except Stopped:
+        return False
     return ok
 
 
@@ -971,8 +1082,26 @@ def ps_unregister(name):
     return "Unregister-ScheduledTask -TaskName %s -Confirm:$false -ErrorAction SilentlyContinue;" % q(name)
 
 
+def ps_register_logon(name, flag):
+    exe, args = self_command(flag)
+    return (
+        "$a=New-ScheduledTaskAction -Execute %s -Argument %s;"
+        "$t=New-ScheduledTaskTrigger -AtLogOn -User ([Security.Principal.WindowsIdentity]::GetCurrent().Name);"
+        "$s=New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 24);"
+        "Register-ScheduledTask -TaskName %s -Action $a -Trigger $t -Settings $s -Force | Out-Null;"
+        % (q(exe), q(args), q(name)))
+
+
+def resume_wanted(cfg):
+    return bool(cfg.get("resume_on_logon", True) and cfg["dest"] and cfg["sources"])
+
+
 def apply_schedule(cfg):
     script = "$ErrorActionPreference='Stop';" + ps_unregister(OLD_TASK)
+    if resume_wanted(cfg):
+        script += ps_register_logon(TASK_RESUME, "--resume")
+    else:
+        script += ps_unregister(TASK_RESUME)
     if cfg["copy_schedule"]:
         script += ps_register(TASK_COPY, "--copy", cfg["copy_days"], cfg["copy_time"])
     else:
@@ -989,7 +1118,7 @@ def apply_schedule(cfg):
 
 def schedule_needs_update(cfg):
     """Расписание включено, но задачи настроены на другой exe (например, на прошлую версию)."""
-    active = cfg["copy_schedule"] or (cfg["archive_enabled"] and cfg["archive_schedule"])
+    active = cfg["copy_schedule"] or (cfg["archive_enabled"] and cfg["archive_schedule"]) or resume_wanted(cfg)
     return bool(active) and os.path.normcase(cfg.get("task_exe", "")) != os.path.normcase(self_command("")[0])
 
 
@@ -1052,13 +1181,15 @@ def main():
     if "--version" in sys.argv:
         print(__version__)
         return
-    if any(a in sys.argv for a in ("--copy", "--archive", "--run")):
+    if any(a in sys.argv for a in ("--copy", "--archive", "--run", "--resume")):
         cfg = load_config()
         if cfg["_status"] != "ok":
-            log = make_log(cfg, "copy" if "--copy" in sys.argv else "archive", None)
+            log = make_log(cfg, "copy" if ("--copy" in sys.argv or "--resume" in sys.argv) else "archive", None)
             log.write("НЕ ЗАПУЩЕНО: настройки %s. Откройте программу, введите пароль и нажмите «Сохранить»." % (
                 "изменены вне программы" if cfg["_status"] == "tampered" else "не подтверждены на этом компьютере"))
             sys.exit(2)
+    if "--resume" in sys.argv:
+        sys.exit(0 if run_resume(cfg) else 1)
     if "--copy" in sys.argv:
         sys.exit(0 if run_copy(cfg) else 1)
     if "--archive" in sys.argv:

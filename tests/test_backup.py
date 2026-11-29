@@ -511,3 +511,67 @@ def test_archive_by_month(env):
     month = "%s. %s" % (d[5:7], sb.MONTHS[int(d[5:7]) - 1])
     out = tmp / "ARCH" / d[:4] / month / ("full_" + d)
     assert (out / "My Drive" / "HR.7z").exists() and (out / sb.DONE_FILE).exists()
+
+
+def test_last_scheduled():
+    now = dt.datetime(2026, 11, 29, 10, 0)                  # воскресенье
+    assert sb.last_scheduled([6], "02:00", now) == dt.datetime(2026, 11, 29, 2, 0)
+    assert sb.last_scheduled([6], "12:00", now) == dt.datetime(2026, 11, 22, 12, 0)
+    assert sb.last_scheduled([4], "02:00", now) == dt.datetime(2026, 11, 27, 2, 0)
+    assert sb.last_scheduled([], "02:00", now) is None
+
+
+def test_resume_interrupted_copy_same_folder(env):
+    tmp, cfg = env
+    d = days_ago(1)
+    old = tmp / "BACKUPS" / ("full_" + d)
+    (old / "HR").mkdir(parents=True)
+    (old / "HR" / "doc.txt").write_text("x")
+    sb.update_state(lambda st: st["copies"].__setitem__(d, {"status": "ВЫПОЛНЯЕТСЯ", "archived": "",
+                                                           "dir": "full_" + d, "layout": "flat"}))
+    cfg["archive_enabled"] = False
+    lines = []
+    assert sb.run_resume(cfg, lines.append, delay=0)
+    assert any("была прервана" in l for l in lines)
+    assert (old / "IT" / "doc.txt").exists()                # докопировано в ту же папку
+    assert not (tmp / "BACKUPS" / ("full_" + TODAY)).exists()
+    assert sb.load_state()["copies"][d]["status"] == "OK"
+    assert "Докопирую" in sb.load_state()["notice"]
+    lines = []
+    assert sb.run_resume(cfg, lines.append, delay=0)        # второй раз делать нечего
+    assert not lines
+
+
+def test_resume_missed_schedule_and_archive(env):
+    tmp, cfg = env
+    now = dt.datetime.now()
+    cfg.update(copy_schedule=True, copy_days=list(range(7)), copy_time="00:00",
+               archive_schedule=True, archive_days=list(range(7)), archive_time="00:00")
+    plan = sb.resume_plan(cfg, sb.load_state(), now)
+    assert plan[1] and plan[2]                               # копии и архива ещё не было
+    assert sb.run_resume(cfg, lambda s: None, delay=0)
+    assert (tmp / "BACKUPS" / ("full_" + TODAY) / "HR").exists()
+    assert (tmp / "ARCH" / TODAY[:4] / ("full_" + TODAY) / sb.DONE_FILE).exists()
+    assert sb.resume_plan(cfg, sb.load_state(), dt.datetime.now())[1:3] == (False, False)
+
+
+def test_resume_interrupted_archive(env):
+    tmp, cfg = env
+    fake_copy(tmp, days_ago(1))
+    sb.update_state(lambda st: st.__setitem__("archive_running", days_ago(1)))
+    plan = sb.resume_plan(cfg, sb.load_state(), dt.datetime.now())
+    assert plan[2] and not plan[1]
+    assert sb.run_resume(cfg, lambda s: None, delay=0)
+    assert "archive_running" not in sb.load_state()
+    assert (tmp / "ARCH" / days_ago(1)[:4] / ("full_" + days_ago(1)) / sb.DONE_FILE).exists()
+
+
+def test_resume_off_and_task_script(env, monkeypatch):
+    tmp, cfg = env
+    sb.update_state(lambda st: st.__setitem__("archive_running", days_ago(1)))
+    cfg["resume_on_logon"] = False
+    assert sb.run_resume(cfg, lambda s: None, delay=0)
+    assert sb.load_state().get("archive_running")           # ничего не делали
+    s = sb.ps_register_logon(sb.TASK_RESUME, "--resume")
+    assert "-AtLogOn" in s and "--resume" in s and sb.TASK_RESUME in s
+    assert sb.resume_wanted(dict(cfg, resume_on_logon=True))

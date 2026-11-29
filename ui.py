@@ -352,6 +352,9 @@ def run_gui(sb, theme="light", tray_only=False):
                                                                       dt.date.today().isoformat()))
     prefix_var.trace_add("write", upd_preview)
     upd_preview()
+    res_var = ctk.BooleanVar(value=bool(cfg.get("resume_on_logon", True)))
+    check(c3, "После входа в Windows докопировать прерванную или пропущенную копию (и архивацию)", res_var
+          ).grid(row=7, column=0, columnspan=4, sticky="w", pady=(10, 0))
     sub_var = ctk.BooleanVar(value=bool(cfg.get("source_subfolder")))
     check(c3, "Создавать папку источника в копии (иначе папки лежат сразу в копии)", sub_var
           ).grid(row=3, column=0, columnspan=4, sticky="w", pady=(10, 0))
@@ -759,6 +762,13 @@ def run_gui(sb, theme="light", tray_only=False):
             if status != tray["status"]:
                 icon.icon = art.tray_icon(status)
                 tray["status"] = status
+            note = st.get("notice") or ""
+            if "notice" in seen and note and note != seen["notice"] and cfg["background"]:
+                try:
+                    icon.notify(note.split("|", 1)[-1], app_title())
+                except Exception:
+                    pass
+            seen["notice"] = note
             for key, label in (("last_copy", "Копирование"), ("last_archive", "Архивация")):
                 v = st.get(key) or ""
                 if key in seen and v and v != seen[key] and cfg["background"]:
@@ -831,6 +841,7 @@ def run_gui(sb, theme="light", tray_only=False):
             raise ValueError("В названии копии нельзя использовать символы %s" % " ".join(sb.BAD_NAME_CHARS))
         cfg["name_prefix"] = prefix
         cfg["source_subfolder"] = sub_var.get()
+        cfg["resume_on_logon"] = res_var.get()
         cfg["log_dir"] = sb.norm(logdir_var.get())
         try:
             cfg["log_keep_days"] = max(1, int(logdays_var.get()))
